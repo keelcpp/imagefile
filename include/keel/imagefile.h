@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/array.h"
+#include "keel/io.h"
 #include "keel/result.h"
 
 namespace keel::imagefile {
@@ -65,7 +66,7 @@ struct ImageDecodeOptions {
     u32 max_height = 65535;
     usize max_pixels = 256ULL * 1024 * 1024;
     usize max_bytes = 512ULL * 1024 * 1024;
-    u32 page = 0;               // 0-based IFD page index for multi-page TIFF
+    u32 page = 0;                // 0-based IFD page index for multi-page TIFF
     bool expand_indexed = false; // If true, indexed PNG/TIFF/GIF images expand to 3-channel RGB
     Allocator* allocator = nullptr;
 };
@@ -76,7 +77,7 @@ struct ImageView {
     u16 channels = 0;
     SampleType sample_type = SampleType::U8;
     usize row_stride_bytes = 0; // 0 means tightly packed: width * channels * sample_byte_size(sample_type)
-    ArrayRef<u8> pixels{};
+    ByteRef pixels{};
 
     [[nodiscard]] constexpr usize effective_row_stride() const noexcept {
         return (row_stride_bytes != 0)
@@ -87,6 +88,38 @@ struct ImageView {
     [[nodiscard]] constexpr bool empty() const noexcept {
         return width == 0 || height == 0 || channels == 0 || pixels.empty();
     }
+};
+
+struct MutImageView {
+    u32 width = 0;
+    u32 height = 0;
+    u16 channels = 0;
+    SampleType sample_type = SampleType::U8;
+    usize row_stride_bytes = 0; // 0 means tightly packed: width * channels * sample_byte_size(sample_type)
+    MutByteRef pixels{};
+
+    [[nodiscard]] constexpr usize effective_row_stride() const noexcept {
+        return (row_stride_bytes != 0)
+                   ? row_stride_bytes
+                   : (as<usize>(width) * as<usize>(channels) * sample_byte_size(sample_type));
+    }
+
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return width == 0 || height == 0 || channels == 0 || pixels.empty();
+    }
+
+    [[nodiscard]] constexpr ImageView as_const() const noexcept {
+        return ImageView{
+            .width = width,
+            .height = height,
+            .channels = channels,
+            .sample_type = sample_type,
+            .row_stride_bytes = row_stride_bytes,
+            .pixels = ByteRef(pixels),
+        };
+    }
+
+    [[nodiscard]] constexpr operator ImageView() const noexcept { return as_const(); }
 };
 
 // Owning row-major interleaved image buffer.
@@ -122,7 +155,19 @@ struct Image {
         };
     }
 
+    [[nodiscard]] MutImageView mut_view() noexcept KEEL_LIFETIMEBOUND {
+        return MutImageView{
+            .width = width,
+            .height = height,
+            .channels = channels,
+            .sample_type = sample_type,
+            .row_stride_bytes = row_stride_bytes(),
+            .pixels = MutByteRef(pixels.data(), pixels.size()),
+        };
+    }
+
     [[nodiscard]] operator ImageView() const noexcept KEEL_LIFETIMEBOUND { return view(); }
+    [[nodiscard]] operator MutImageView() noexcept KEEL_LIFETIMEBOUND { return mut_view(); }
 
     [[nodiscard]] Image clone(Allocator* alloc = nullptr) const {
         Image copy;
@@ -142,31 +187,34 @@ struct Image {
 [[nodiscard]] Result<Image> expand_palette(const Image& indexed, Allocator* alloc = nullptr);
 
 // Format sniffing & header inspection without decoding pixel payloads.
-[[nodiscard]] bool is_tiff_bytes(ArrayRef<u8> bytes) noexcept;
-[[nodiscard]] ImageFormat sniff_image_format(ArrayRef<u8> bytes) noexcept;
+[[nodiscard]] bool is_tiff_bytes(ByteRef bytes) noexcept;
+[[nodiscard]] ImageFormat sniff_image_format(ByteRef bytes) noexcept;
 
-[[nodiscard]] Result<ImageInfo> peek_image(ArrayRef<u8> bytes, ImageFormat hint = ImageFormat::Unknown);
-[[nodiscard]] Result<ImageInfo> peek_png(ArrayRef<u8> bytes);
-[[nodiscard]] Result<ImageInfo> peek_jpeg(ArrayRef<u8> bytes);
-[[nodiscard]] Result<ImageInfo> peek_tiff(ArrayRef<u8> bytes);
-[[nodiscard]] Result<ImageInfo> peek_bmp(ArrayRef<u8> bytes);
-[[nodiscard]] Result<ImageInfo> peek_tga(ArrayRef<u8> bytes);
-[[nodiscard]] Result<ImageInfo> peek_pnm(ArrayRef<u8> bytes);
-[[nodiscard]] Result<ImageInfo> peek_gif(ArrayRef<u8> bytes);
-[[nodiscard]] Result<u32> tiff_page_count(ArrayRef<u8> bytes);
+[[nodiscard]] Result<ImageInfo> peek_image(ByteRef bytes, ImageFormat hint = ImageFormat::Unknown);
+[[nodiscard]] Result<ImageInfo> peek_image(
+    const ByteReader& reader, ImageFormat hint = ImageFormat::Unknown, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ImageInfo> peek_png(ByteRef bytes);
+[[nodiscard]] Result<ImageInfo> peek_jpeg(ByteRef bytes);
+[[nodiscard]] Result<ImageInfo> peek_tiff(ByteRef bytes);
+[[nodiscard]] Result<ImageInfo> peek_bmp(ByteRef bytes);
+[[nodiscard]] Result<ImageInfo> peek_tga(ByteRef bytes);
+[[nodiscard]] Result<ImageInfo> peek_pnm(ByteRef bytes);
+[[nodiscard]] Result<ImageInfo> peek_gif(ByteRef bytes);
+[[nodiscard]] Result<u32> tiff_page_count(ByteRef bytes);
 
 // In-memory decoding.
-[[nodiscard]] Result<Image> decode_image(ArrayRef<u8> bytes, const ImageDecodeOptions& opts = {});
-[[nodiscard]] Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts = {});
-[[nodiscard]] Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts = {});
-[[nodiscard]] Result<Image> decode_tiff(ArrayRef<u8> bytes, const ImageDecodeOptions& opts = {});
-[[nodiscard]] Result<Image> decode_bmp(ArrayRef<u8> bytes, const ImageDecodeOptions& opts = {});
-[[nodiscard]] Result<Image> decode_tga(ArrayRef<u8> bytes, const ImageDecodeOptions& opts = {});
-[[nodiscard]] Result<Image> decode_pnm(ArrayRef<u8> bytes, const ImageDecodeOptions& opts = {});
-[[nodiscard]] Result<Image> decode_gif(ArrayRef<u8> bytes, const ImageDecodeOptions& opts = {});
+[[nodiscard]] Result<Image> decode_image(ByteRef bytes, const ImageDecodeOptions& opts = {});
+[[nodiscard]] Result<Image> decode_png(ByteRef bytes, const ImageDecodeOptions& opts = {});
+[[nodiscard]] Result<Image> decode_jpeg(ByteRef bytes, const ImageDecodeOptions& opts = {});
+[[nodiscard]] Result<Image> decode_tiff(ByteRef bytes, const ImageDecodeOptions& opts = {});
+[[nodiscard]] Result<Image> decode_bmp(ByteRef bytes, const ImageDecodeOptions& opts = {});
+[[nodiscard]] Result<Image> decode_tga(ByteRef bytes, const ImageDecodeOptions& opts = {});
+[[nodiscard]] Result<Image> decode_pnm(ByteRef bytes, const ImageDecodeOptions& opts = {});
+[[nodiscard]] Result<Image> decode_gif(ByteRef bytes, const ImageDecodeOptions& opts = {});
 
-// File-based inspection & decoding.
-[[nodiscard]] Result<ImageInfo> peek_image_file(StringRef path);
+// Stream & file-based inspection & decoding.
+[[nodiscard]] Result<ImageInfo> peek_image_file(StringRef path, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Image> read_image(const ByteReader& reader, const ImageDecodeOptions& opts = {});
 [[nodiscard]] Result<Image> read_image(StringRef path, const ImageDecodeOptions& opts = {});
 
 // Encoding options & format encoders.
@@ -206,15 +254,30 @@ struct PnmEncodeOptions {
     Allocator* allocator = nullptr;
 };
 
+struct ImageWriteOptions {
+    i32 png_compression_level = 6;
+    ArrayRef<u16> png_palette{};
+    i32 jpeg_quality = 90;
+    TiffCompression tiff_compression = TiffCompression::None;
+    bool tiff_bigtiff = false;
+    PnmSubformat pnm_subformat = PnmSubformat::Auto;
+    Allocator* allocator = nullptr;
+};
+
 [[nodiscard]] Result<Array<u8>> encode_png(const ImageView& view, const PngEncodeOptions& opts = {});
 [[nodiscard]] Result<Array<u8>> encode_jpeg(const ImageView& view, const JpegEncodeOptions& opts = {});
 [[nodiscard]] Result<Array<u8>> encode_bmp(const ImageView& view, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<u8>> encode_tga(const ImageView& view, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<u8>> encode_pnm(const ImageView& view, const PnmEncodeOptions& opts = {});
 [[nodiscard]] Result<Array<u8>> encode_tiff(
-    const ImageView& view, const TiffEncodeOptions& opts = {}, ArrayRef<u8> append_to_existing = {});
+    const ImageView& view, const TiffEncodeOptions& opts = {}, ByteRef append_to_existing = {});
 
-[[nodiscard]] Result<Array<u8>> encode_image(const ImageView& view, ImageFormat fmt, Allocator* alloc = nullptr);
-[[nodiscard]] Result<void> write_image(StringRef path, const ImageView& view);
+[[nodiscard]] Result<Array<u8>> encode_image(
+    const ImageView& view, ImageFormat fmt, const ImageWriteOptions& opts = {});
+[[nodiscard]] inline Result<Array<u8>> encode_image(const ImageView& view, ImageFormat fmt, Allocator* alloc) {
+    return encode_image(view, fmt, ImageWriteOptions{.allocator = alloc});
+}
+
+[[nodiscard]] Error write_image(StringRef path, const ImageView& view, const ImageWriteOptions& opts = {});
 
 } // namespace keel::imagefile

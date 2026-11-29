@@ -1357,6 +1357,53 @@ void test_file_io_and_robustness() {
         TEST_CHECK(jpg_b.is_ok() && jpg_b->allocator() == a);
         auto jpg_d = decode_jpeg(*jpg_b, ImageDecodeOptions{.allocator = a});
         TEST_CHECK(jpg_d.is_ok() && jpg_d->pixels.allocator() == a);
+
+        // MutImageView & ByteReader streaming peek/read & ImageWriteOptions
+        Image mut_img = rgb.clone(a);
+        MutImageView mv = mut_img.mut_view();
+        TEST_CHECK(!mv.empty() && mv.effective_row_stride() == mut_img.row_stride_bytes());
+        mv.pixels[0] = 42u;
+        TEST_CHECK(mut_img.pixels[0] == 42u);
+        ImageView cv = mv;
+        TEST_CHECK(cv.pixels[0] == 42u);
+
+        struct NonContigReader final : ByteReader {
+            ByteRef src{};
+            mutable usize total_read = 0u;
+            [[nodiscard]] u64 size() const noexcept override { return as<u64>(src.size()); }
+            [[nodiscard]] Result<usize> read_at(u64 offset, MutArrayRef<u8> buf) const noexcept override {
+                if (buf.empty() || offset >= as<u64>(src.size())) return usize{0};
+                const usize off = as<usize>(offset);
+                const usize avail = src.size() - off;
+                const usize n = (buf.size() < avail) ? buf.size() : avail;
+                mem_copy(buf.data(), src.data() + off, n);
+                total_read += n;
+                return n;
+            }
+        };
+
+        Image big_img = make_test_imagefile(256, 256, 3, SampleType::U8);
+        auto big_png = encode_image(big_img, ImageFormat::Png,
+                                    ImageWriteOptions{.png_compression_level = 0, .allocator = a});
+        TEST_CHECK(big_png.is_ok() && big_png->size() > 100000u);
+        if (big_png) {
+            NonContigReader rdr;
+            rdr.src = *big_png;
+            auto pk = peek_image(rdr, ImageFormat::Unknown, a);
+            TEST_CHECK(pk.is_ok() && pk->format == ImageFormat::Png && pk->width == 256u && pk->height == 256u);
+            TEST_CHECK(rdr.total_read <= 65536u); // Prefix-only read!
+
+            auto rd = read_image(rdr, ImageDecodeOptions{.allocator = a});
+            TEST_CHECK(rd.is_ok() && rd->pixels == big_img.pixels);
+        }
+
+        String opts_tif = path_join(tmp_dir, "keel_img_write_opts.tif");
+        Error w_err = write_image(opts_tif, mut_img,
+                                  ImageWriteOptions{.tiff_compression = TiffCompression::Deflate, .allocator = a});
+        TEST_CHECK(w_err.is_ok());
+        auto r_tif = read_image(opts_tif, ImageDecodeOptions{.allocator = a});
+        TEST_CHECK(r_tif.is_ok() && r_tif->pixels == mut_img.pixels);
+        (void)fs_remove(opts_tif);
     }
 }
 
