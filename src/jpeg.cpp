@@ -1261,7 +1261,7 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
             if (exif_orientation >= 5u) {
                 KEEL_TRY(detail::validate_decode_allocation(img.height, img.width, img.channels, img.sample_type, opts));
             }
-            return apply_exif_orientation(img, exif_orientation, dst_alloc);
+            KEEL_TRY(detail::orient_image_in_place(img, exif_orientation, dst_alloc));
         }
         return img;
     }
@@ -1394,7 +1394,7 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
         if (exif_orientation >= 5u) {
             KEEL_TRY(detail::validate_decode_allocation(img.height, img.width, img.channels, img.sample_type, opts));
         }
-        return apply_exif_orientation(img, exif_orientation, dst_alloc);
+        KEEL_TRY(detail::orient_image_in_place(img, exif_orientation, dst_alloc));
     }
     return img;
 }

@@ -1420,14 +1420,13 @@ Result<Image> decode_tiff(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
 
     const bool will_orient = (opts.apply_exif_orientation && timg.orientation >= 2u && timg.orientation <= 8u);
     if (will_expand) {
-        Allocator* exp_alloc = will_orient ? scratch.allocator() : dst_alloc;
-        KEEL_TRY_ASSIGN(Image expanded, expand_palette(img, exp_alloc));
+        KEEL_TRY_ASSIGN(Image expanded, expand_palette(img, dst_alloc));
         if (will_orient) {
             if (timg.orientation >= 5u) {
                 KEEL_TRY(detail::validate_decode_allocation(expanded.height, expanded.width, expanded.channels,
                                                             expanded.sample_type, opts));
             }
-            return apply_exif_orientation(expanded, timg.orientation, dst_alloc);
+            KEEL_TRY(detail::orient_image_in_place(expanded, timg.orientation, dst_alloc));
         }
         return expanded;
     }
@@ -1435,7 +1434,7 @@ Result<Image> decode_tiff(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
         if (timg.orientation >= 5u) {
             KEEL_TRY(detail::validate_decode_allocation(img.height, img.width, img.channels, img.sample_type, opts));
         }
-        return apply_exif_orientation(img, timg.orientation, dst_alloc);
+        KEEL_TRY(detail::orient_image_in_place(img, timg.orientation, dst_alloc));
     }
     return img;
 }

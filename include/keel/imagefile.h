@@ -15,6 +15,8 @@ enum class ImageFormat : u8 {
     Tga,
     Pnm,
     Gif,
+    Webp,
+    WebP = Webp,
 };
 
 enum class SampleType : u8 {
@@ -216,6 +218,7 @@ struct Image {
 [[nodiscard]] Result<ImageInfo> peek_tga(ByteRef bytes);
 [[nodiscard]] Result<ImageInfo> peek_pnm(ByteRef bytes);
 [[nodiscard]] Result<ImageInfo> peek_gif(ByteRef bytes, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ImageInfo> peek_webp(ByteRef bytes);
 [[nodiscard]] Result<u32> tiff_page_count(ByteRef bytes);
 
 // In-memory decoding.
@@ -238,6 +241,8 @@ struct Image {
 [[nodiscard]] Result<Image> decode_pnm(
     ByteRef bytes, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Image> decode_gif(
+    ByteRef bytes, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Image> decode_webp(
     ByteRef bytes, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
 
 // Stream & file-based inspection & decoding.
@@ -284,6 +289,10 @@ struct PnmEncodeOptions {
     PnmSubformat subformat = PnmSubformat::Auto;
 };
 
+struct WebpEncodeOptions {
+    i32 effort = 4; // 0..9 lossless VP8L compression effort (0 = fast literal/RLE, >=1 = LZ77 + ColorCache + SubtractGreen)
+};
+
 struct ImageWriteOptions {
     i32 png_compression_level = 6;
     ArrayRef<u16> png_palette{};
@@ -291,6 +300,7 @@ struct ImageWriteOptions {
     TiffCompression tiff_compression = TiffCompression::None;
     bool tiff_bigtiff = false;
     PnmSubformat pnm_subformat = PnmSubformat::Auto;
+    i32 webp_effort = 4;
 };
 
 [[nodiscard]] Result<Array<u8>> encode_png(
@@ -305,6 +315,8 @@ struct ImageWriteOptions {
     const ImageView& view, const TiffEncodeOptions& opts = {}, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<u8>> encode_tiff(
     const ImageView& view, ByteRef append_to_existing, const TiffEncodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<u8>> encode_webp(
+    const ImageView& view, const WebpEncodeOptions& opts = {}, Allocator* alloc = nullptr);
 
 [[nodiscard]] Result<Array<u8>> encode_image(
     const ImageView& view, ImageFormat fmt, const ImageWriteOptions& opts = {}, Allocator* alloc = nullptr);

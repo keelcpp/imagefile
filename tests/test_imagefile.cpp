@@ -1540,6 +1540,7 @@ const char* format_name(ImageFormat f) noexcept {
         case ImageFormat::Tga: return "tga";
         case ImageFormat::Pnm: return "pnm";
         case ImageFormat::Gif: return "gif";
+        case ImageFormat::Webp: return "webp";
         case ImageFormat::Unknown: return "unknown";
     }
     return "unknown";
@@ -2074,6 +2075,167 @@ void test_spec_completeness() {
             }
         }
     }
+
+    // 7. Native WebP (VP8L lossless roundtrip 1..4 ch, effort 0 & 4, odd dimensions, VP8X+EXIF, ANMF, PNG eXIf, zero-alloc in-place EXIF)
+    {
+        // 7a. Lossless WebP roundtrips across 1, 2, 3, 4 channels and effort 0 / 4
+        const u32 dims[3][2] = {{1u, 1u}, {37u, 23u}, {129u, 65u}};
+        for (usize di = 0; di < 3u; ++di) {
+            const u32 w = dims[di][0];
+            const u32 h = dims[di][1];
+            const usize npix = keel::as<usize>(w) * keel::as<usize>(h);
+
+            // 4-ch RGBA with repeating runs + gradients + semi-transparent alpha
+            Array<u8> rgba(npix * 4u, u8{0});
+            for (usize i = 0; i < npix; ++i) {
+                if ((i % 11u) < 4u && i >= 4u) {
+                    rgba[i * 4u + 0u] = rgba[(i - 1u) * 4u + 0u];
+                    rgba[i * 4u + 1u] = rgba[(i - 1u) * 4u + 1u];
+                    rgba[i * 4u + 2u] = rgba[(i - 1u) * 4u + 2u];
+                    rgba[i * 4u + 3u] = rgba[(i - 1u) * 4u + 3u];
+                } else {
+                    rgba[i * 4u + 0u] = keel::as<u8>((i * 37u + 13u) & 0xFFu);
+                    rgba[i * 4u + 1u] = keel::as<u8>((i * 73u + 51u) & 0xFFu);
+                    rgba[i * 4u + 2u] = keel::as<u8>((i * 19u + 200u) & 0xFFu);
+                    rgba[i * 4u + 3u] = keel::as<u8>((i % 3u == 0u) ? 128u : 255u);
+                }
+            }
+            for (i32 eff : {0, 4}) {
+                auto wp = encode_webp(ImageView{w, h, 4u, SampleType::U8, 0u, rgba}, WebpEncodeOptions{.effort = eff});
+                TEST_CHECK(wp.is_ok());
+                if (wp) {
+                    TEST_CHECK(sniff_image_format(*wp) == ImageFormat::Webp);
+                    TEST_CHECK(sniff_image_format(*wp) == ImageFormat::WebP);
+                    auto info = peek_image(*wp);
+                    TEST_CHECK(info.is_ok() && info->format == ImageFormat::Webp && info->width == w &&
+                               info->height == h && info->channels == 4u && info->page_count == 1u);
+                    auto dec = decode_image_rgba8(*wp);
+                    TEST_CHECK(dec.is_ok() && dec->width == w && dec->height == h && dec->channels == 4u &&
+                               dec->pixels == rgba);
+                }
+            }
+
+            // 3-ch RGB opaque -> decodes as 3-ch RGB via decode_webp and 4-ch RGBA via decode_image_rgba8
+            Array<u8> rgb(npix * 3u, u8{0});
+            for (usize i = 0; i < npix * 3u; ++i) {
+                rgb[i] = keel::as<u8>((i * 29u + 7u) & 0xFFu);
+            }
+            auto wp_rgb = encode_image(ImageView{w, h, 3u, SampleType::U8, 0u, rgb}, ImageFormat::Webp);
+            TEST_CHECK(wp_rgb.is_ok());
+            if (wp_rgb) {
+                auto info = peek_webp(*wp_rgb);
+                TEST_CHECK(info.is_ok() && info->channels == 3u);
+                auto dec3 = decode_webp(*wp_rgb);
+                TEST_CHECK(dec3.is_ok() && dec3->channels == 3u && dec3->pixels == rgb);
+            }
+        }
+
+        // 7b. PNG eXIf chunk (little-endian "II" TIFF payload, orientation = 8 -> 270 CW)
+        Array<u8> png_px(6u * 4u * 3u, u8{0});
+        for (u32 r = 0; r < 4u; ++r) {
+            for (u32 c = 0; c < 6u; ++c) {
+                const usize idx = (keel::as<usize>(r) * 6u + keel::as<usize>(c)) * 3u;
+                png_px[idx + 0u] = keel::as<u8>(r * 40u + c);
+                png_px[idx + 1u] = keel::as<u8>(100u + c);
+                png_px[idx + 2u] = keel::as<u8>(200u + r);
+            }
+        }
+        auto base_png = encode_png(ImageView{6u, 4u, 3u, SampleType::U8, 0u, png_px});
+        TEST_CHECK(base_png.is_ok());
+        if (base_png) {
+            // Raw TIFF payload for PNG eXIf: "II\x2A\0\x08\0\0\0" + count=1 + tag(0x0112, SHORT=3, 1, 8) + next=0 = 26 bytes
+            const u8 exif_ii[26] = {
+                'I', 'I', 42u, 0u, 8u, 0u, 0u, 0u,
+                1u, 0u,
+                0x12u, 0x01u, 0x03u, 0x00u, 1u, 0u, 0u, 0u, 8u, 0u, 0u, 0u,
+                0u, 0u, 0u, 0u
+            };
+            // Insert eXIf chunk right after 8-byte sig + 25-byte IHDR chunk (offset 33)
+            Array<u8> png_exif;
+            png_exif.append(ArrayRef<u8>(base_png->data(), 33u));
+            png_exif.push_back(0u); png_exif.push_back(0u); png_exif.push_back(0u); png_exif.push_back(26u);
+            const usize cpos = png_exif.size();
+            png_exif.push_back('e'); png_exif.push_back('X'); png_exif.push_back('I'); png_exif.push_back('f');
+            png_exif.append(ArrayRef<u8>(exif_ii, 26u));
+            const u32 crc = keel::compress::crc32(png_exif.slice(cpos, 30u));
+            png_exif.push_back(keel::as<u8>((crc >> 24) & 0xFFu));
+            png_exif.push_back(keel::as<u8>((crc >> 16) & 0xFFu));
+            png_exif.push_back(keel::as<u8>((crc >> 8) & 0xFFu));
+            png_exif.push_back(keel::as<u8>(crc & 0xFFu));
+            png_exif.append(ArrayRef<u8>(base_png->data() + 33u, base_png->size() - 33u));
+
+            auto pinfo = peek_png(png_exif);
+            TEST_CHECK(pinfo.is_ok() && pinfo->exif_orientation == 8u);
+            auto prot = decode_png(png_exif, ImageDecodeOptions{.apply_exif_orientation = true});
+            auto exp8 = apply_exif_orientation(
+                *decode_png(png_exif, ImageDecodeOptions{.apply_exif_orientation = false}), 8u);
+            TEST_CHECK(prot.is_ok() && exp8.is_ok() && prot->width == 4u && prot->height == 6u &&
+                       prot->pixels == exp8->pixels);
+
+            // Zero extra pixel allocation check for orientation 3 (180 deg in-place) on PNG eXIf!
+            Array<u8> png_exif3(png_exif.as_ref());
+            png_exif3[33u + 8u + 18u] = 3u; // change orientation 8 -> 3 and recompute CRC
+            const u32 crc3 = keel::compress::crc32(png_exif3.slice(37u, 30u));
+            png_exif3[67u] = keel::as<u8>((crc3 >> 24) & 0xFFu);
+            png_exif3[68u] = keel::as<u8>((crc3 >> 16) & 0xFFu);
+            png_exif3[69u] = keel::as<u8>((crc3 >> 8) & 0xFFu);
+            png_exif3[70u] = keel::as<u8>(crc3 & 0xFFu);
+
+            usize allocs_o3 = 0;
+            Allocator count_alloc{
+                .alloc = [](void* ctx, usize sz, usize al) noexcept -> void* {
+                    ++(*static_cast<usize*>(ctx));
+                    return default_allocator()->try_alloc_bytes(sz, al);
+                },
+                .realloc = [](void* ctx, void* p, usize osz, usize nsz, usize al) noexcept -> void* {
+                    ++(*static_cast<usize*>(ctx));
+                    return default_allocator()->try_realloc_bytes(p, osz, nsz, al);
+                },
+                .free = [](void*, void* p, usize sz, usize al) noexcept {
+                    default_allocator()->free_bytes(p, sz, al);
+                },
+                .ctx = &allocs_o3,
+            };
+            auto p3 = decode_png(png_exif3, ImageDecodeOptions{.apply_exif_orientation = true}, &count_alloc);
+            TEST_CHECK(p3.is_ok() && allocs_o3 == 1u); // Strictly 1 pixel buffer allocation (zero-alloc in-place flip!)
+        }
+
+        // 7c. Multi-tile (> 32x32) EXIF orientations 2..8 exact equivalence check on 73x51 RGBA image
+        Image big;
+        big.width = 73u;
+        big.height = 51u;
+        big.channels = 4u;
+        big.sample_type = SampleType::U8;
+        big.pixels.resize(73u * 51u * 4u, u8{0});
+        for (u32 r = 0; r < 51u; ++r) {
+            for (u32 c = 0; c < 73u; ++c) {
+                const usize p = (keel::as<usize>(r) * 73u + keel::as<usize>(c)) * 4u;
+                big.pixels[p + 0u] = keel::as<u8>(r);
+                big.pixels[p + 1u] = keel::as<u8>(c);
+                big.pixels[p + 2u] = keel::as<u8>((r * 3u + c * 7u) & 0xFFu);
+                big.pixels[p + 3u] = 255u;
+            }
+        }
+        // Verify applying each orientation twice (involution for 2,3,4,5,7; 6 followed by 8 == identity!) recovers `big`
+        for (u8 inv_ori : {u8{2}, u8{3}, u8{4}, u8{5}, u8{7}}) {
+            auto a = apply_exif_orientation(big, inv_ori);
+            TEST_CHECK(a.is_ok());
+            if (a) {
+                auto b = apply_exif_orientation(*a, inv_ori);
+                TEST_CHECK(b.is_ok() && b->width == 73u && b->height == 51u && b->pixels == big.pixels);
+            }
+        }
+        auto r90 = apply_exif_orientation(big, 6u);
+        TEST_CHECK(r90.is_ok() && r90->width == 51u && r90->height == 73u);
+        if (r90) {
+            auto r360 = apply_exif_orientation(*r90, 8u);
+            TEST_CHECK(r360.is_ok() && r360->width == 73u && r360->height == 51u && r360->pixels == big.pixels);
+        }
+
+        // 7d. Malformed / truncated WebP rejection
+        const u8 bad_riff[16] = {'R', 'I', 'F', 'F', 8u, 0u, 0u, 0u, 'W', 'E', 'B', 'P', 'V', 'P', '8', 'L'};
+        TEST_CHECK(decode_webp(ArrayRef<u8>(bad_riff, sizeof(bad_riff))).is_err());
+    }
 }
 
 const char* sample_type_name(SampleType st) noexcept {
@@ -2115,7 +2277,7 @@ bool parse_sample_type_arg(StringRef s, SampleType& out) noexcept {
     return false;
 }
 
-i32 cli_decode(StringRef in_path, StringRef out_raw_path, u32 page, bool expand_indexed) {
+i32 cli_decode(StringRef in_path, StringRef out_raw_path, u32 page, bool expand_indexed, bool apply_exif = false) {
     auto bytes_res = fs_read_file(in_path);
     if (!bytes_res) {
         keel::eprintln("read error");
@@ -2124,10 +2286,12 @@ i32 cli_decode(StringRef in_path, StringRef out_raw_path, u32 page, bool expand_
     const ImageFormat fmt = sniff_image_format(*bytes_res);
     auto info_res = peek_image(*bytes_res);
     const u32 pages = info_res ? info_res->page_count : 1u;
+    const u8 exif_ori = info_res ? info_res->exif_orientation : 1u;
 
     ImageDecodeOptions opts;
     opts.page = page;
     opts.expand_indexed = expand_indexed;
+    opts.apply_exif_orientation = apply_exif;
     opts.max_bytes = 64ULL * 1024 * 1024;
 
     auto dec = decode_image(*bytes_res, opts);
@@ -2148,9 +2312,9 @@ i32 cli_decode(StringRef in_path, StringRef out_raw_path, u32 page, bool expand_
     }
 
     keel::println(
-        "{{\"format\":\"{}\",\"width\":{},\"height\":{},\"channels\":{},\"sample_type\":\"{}\",\"has_palette\":{},\"palette_bits\":{},\"palette_entries\":{},\"page_count\":{}}}",
+        "{{\"format\":\"{}\",\"width\":{},\"height\":{},\"channels\":{},\"sample_type\":\"{}\",\"has_palette\":{},\"palette_bits\":{},\"palette_entries\":{},\"page_count\":{},\"exif_orientation\":{}}}",
         format_name(fmt), dec->width, dec->height, dec->channels, sample_type_name(dec->sample_type),
-        dec->has_palette() ? "true" : "false", dec->palette_bits, dec->palette_entry_count(), pages);
+        dec->has_palette() ? "true" : "false", dec->palette_bits, dec->palette_entry_count(), pages, exif_ori);
     return 0;
 }
 
@@ -2173,6 +2337,10 @@ i32 cli_encode(StringRef fmt, u32 w, u32 h, u16 ch, SampleType st, StringRef in_
     Result<Array<u8>> enc = ErrorCode::InvalidArgument;
     if (fmt == "png") {
         enc = encode_png(view, PngEncodeOptions{.compression_level = 6});
+    } else if (fmt == "webp") {
+        u32 eff = 4;
+        if (!extra.empty()) (void)parse_u32_arg(extra, eff);
+        enc = encode_webp(view, WebpEncodeOptions{.effort = keel::as<i32>(eff)});
     } else if (fmt == "jpeg") {
         u32 q = 92;
         if (!extra.empty()) (void)parse_u32_arg(extra, q);
@@ -2256,9 +2424,11 @@ int main(int argc, char** argv) {
     if (argc >= 4 && StringRef(argv[1]) == "--decode") {
         u32 page = 0;
         bool expand = false;
+        bool apply_exif = false;
         if (argc >= 5) (void)parse_u32_arg(StringRef(argv[4]), page);
         if (argc >= 6 && StringRef(argv[5]) == "1") expand = true;
-        return cli_decode(StringRef(argv[2]), StringRef(argv[3]), page, expand);
+        if (argc >= 7 && StringRef(argv[6]) == "1") apply_exif = true;
+        return cli_decode(StringRef(argv[2]), StringRef(argv[3]), page, expand, apply_exif);
     }
     if (argc >= 9 && StringRef(argv[1]) == "--encode") {
         u32 w = 0, h = 0, ch = 0;

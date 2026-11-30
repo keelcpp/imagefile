@@ -226,7 +226,10 @@ Result<ImageInfo> peek_png(ArrayRef<u8> bytes) {
     KEEL_TRY_ASSIGN(const png_impl::PngIhdr ihdr, png_impl::parse_ihdr(bytes));
 
     u16 channels = png_impl::color_type_channels(ihdr.color_type);
-    if (ihdr.color_type == 0u || ihdr.color_type == 2u) {
+    u8 exif_orientation = 1u;
+    bool saw_trns = false;
+    bool saw_idat = false;
+    {
         const u8* data = bytes.data();
         const usize len = bytes.size();
         usize offset = 8u;
@@ -236,14 +239,22 @@ Result<ImageInfo> peek_png(ArrayRef<u8> bytes) {
                 break;
             }
             const u8* chunk_type = data + offset + 4u;
-            if (mem_eq(chunk_type, "tRNS", 4)) {
+            const u8* chunk_data = data + offset + 8u;
+            if (!saw_idat && !saw_trns && (ihdr.color_type == 0u || ihdr.color_type == 2u) &&
+                mem_eq(chunk_type, "tRNS", 4)) {
                 const usize expected_len = (ihdr.color_type == 0u) ? 2u : 6u;
                 if (chunk_len == expected_len) {
                     channels = as<u16>(channels + 1u);
                 }
-                break;
-            }
-            if (mem_eq(chunk_type, "IDAT", 4) || mem_eq(chunk_type, "IEND", 4)) {
+                saw_trns = true;
+            } else if (mem_eq(chunk_type, "eXIf", 4)) {
+                const u8 ori = detail::parse_exif_orientation_flexible(chunk_data, chunk_len);
+                if (ori != 0u) {
+                    exif_orientation = ori;
+                }
+            } else if (mem_eq(chunk_type, "IDAT", 4)) {
+                saw_idat = true;
+            } else if (mem_eq(chunk_type, "IEND", 4)) {
                 break;
             }
             offset += 12u + chunk_len;
@@ -259,6 +270,7 @@ Result<ImageInfo> peek_png(ArrayRef<u8> bytes) {
     info.sample_type = (ihdr.bit_depth == 16u) ? SampleType::U16 : SampleType::U8;
     info.has_palette = (ihdr.color_type == 3u);
     info.page_count = 1;
+    info.exif_orientation = exif_orientation;
     return info;
 }
 
@@ -279,6 +291,7 @@ Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, All
     bool saw_plte = false;
     bool saw_trns = false;
     u16 trns_key[3] = {0, 0, 0};
+    u8 exif_orientation = 1u;
     bool saw_iend = false;
 
     const u8* data = bytes.data();
@@ -343,6 +356,11 @@ Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, All
             } else {
                 // tRNS is forbidden for color types that already have an alpha channel (4, 6).
                 return ErrorCode::InvalidData;
+            }
+        } else if (mem_eq(chunk_type, "eXIf", 4)) {
+            const u8 ori = detail::parse_exif_orientation_flexible(chunk_data, chunk_len);
+            if (ori != 0u) {
+                exif_orientation = ori;
             }
         } else if (mem_eq(chunk_type, "IDAT", 4)) {
             idat_stream.append(ArrayRef<u8>(chunk_data, chunk_len));
@@ -468,6 +486,17 @@ Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, All
 
     const usize npix = w * h;
 
+    auto maybe_orient = [&](Image& target) -> Result<void> {
+        if (opts.apply_exif_orientation && exif_orientation >= 2u && exif_orientation <= 8u) {
+            if (exif_orientation >= 5u) {
+                KEEL_TRY(detail::validate_decode_allocation(target.height, target.width, target.channels,
+                                                            target.sample_type, opts));
+            }
+            KEEL_TRY(detail::orient_image_in_place(target, exif_orientation, dst_alloc));
+        }
+        return {};
+    };
+
     // Apply tRNS color-key transparency for grayscale (type 0 -> GA) and RGB (type 2 -> RGBA).
     if (apply_key_trns) {
         const u16 out_ch = as<u16>(channels + 1u);
@@ -532,6 +561,7 @@ Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, All
                 }
             }
         }
+        KEEL_TRY(maybe_orient(out));
         return out;
     }
 
@@ -559,12 +589,16 @@ Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, All
             }
             dp[i * 4u + 3u] = (idx < trns_alpha.size()) ? trns_alpha[idx] : u8{255};
         }
+        KEEL_TRY(maybe_orient(out));
         return out;
     }
 
     if (opts.expand_indexed && img.has_palette()) {
-        return expand_palette(img, dst_alloc);
+        KEEL_TRY_ASSIGN(Image expanded, expand_palette(img, dst_alloc));
+        KEEL_TRY(maybe_orient(expanded));
+        return expanded;
     }
+    KEEL_TRY(maybe_orient(img));
     return img;
 }
 

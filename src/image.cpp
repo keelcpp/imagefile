@@ -71,6 +71,7 @@ namespace image_impl {
         return ImageFormat::Pnm;
     }
     if (ext.equals_ignore_ascii_case("gif")) return ImageFormat::Gif;
+    if (ext.equals_ignore_ascii_case("webp")) return ImageFormat::Webp;
     return ImageFormat::Unknown;
 }
 
@@ -107,6 +108,12 @@ ImageFormat sniff_image_format(ByteRef bytes) noexcept {
     if (n >= 6 && hdr[0] == 'G' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == '8' &&
         (hdr[4] == '7' || hdr[4] == '9') && hdr[5] == 'a') {
         return ImageFormat::Gif;
+    }
+
+    // WebP: 'RIFF' <4-byte size> 'WEBP'
+    if (n >= 12 && hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F' &&
+        hdr[8] == 'W' && hdr[9] == 'E' && hdr[10] == 'B' && hdr[11] == 'P') {
+        return ImageFormat::Webp;
     }
 
     // PNM: 'P1' .. 'P6' followed by whitespace or comment
@@ -198,6 +205,129 @@ Result<Image> expand_palette(const Image& indexed, Allocator* alloc) {
     return out;
 }
 
+namespace detail {
+
+namespace {
+inline void swap_bytes_small(u8* a, u8* b, usize n) noexcept {
+    u8 tmp[64];
+    usize off = 0;
+    while (off < n) {
+        const usize chunk = ((n - off) < sizeof(tmp)) ? (n - off) : sizeof(tmp);
+        mem_copy(tmp, a + off, chunk);
+        mem_copy(a + off, b + off, chunk);
+        mem_copy(b + off, tmp, chunk);
+        off += chunk;
+    }
+}
+
+void transpose_orient_tiled(const u8* src, u8* dst, usize w, usize h, usize px_bytes, u8 orientation) noexcept {
+    constexpr usize kTile = 32u;
+    const usize src_stride = w * px_bytes;
+    const usize out_stride = h * px_bytes; // out_w == h for orientations 5..8
+
+    for (usize sr0 = 0; sr0 < h; sr0 += kTile) {
+        const usize sr_end = ((sr0 + kTile) < h) ? (sr0 + kTile) : h;
+        for (usize sc0 = 0; sc0 < w; sc0 += kTile) {
+            const usize sc_end = ((sc0 + kTile) < w) ? (sc0 + kTile) : w;
+            for (usize sr = sr0; sr < sr_end; ++sr) {
+                const u8* srow = src + sr * src_stride;
+                for (usize sc = sc0; sc < sc_end; ++sc) {
+                    usize dr = sc;
+                    usize dc = sr;
+                    if (orientation == 6u) {
+                        dr = sc;
+                        dc = h - 1u - sr;
+                    } else if (orientation == 7u) {
+                        dr = w - 1u - sc;
+                        dc = h - 1u - sr;
+                    } else if (orientation == 8u) {
+                        dr = w - 1u - sc;
+                        dc = sr;
+                    }
+                    mem_copy(dst + dr * out_stride + dc * px_bytes, srow + sc * px_bytes, px_bytes);
+                }
+            }
+        }
+    }
+}
+} // namespace
+
+Error orient_image_in_place(Image& img, u8 orientation, Allocator* alloc) {
+    if (img.width == 0 || img.height == 0 || img.channels == 0 || img.pixels.empty()) [[unlikely]] {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (orientation < 1u || orientation > 8u) [[unlikely]] {
+        return Error{ErrorCode::InvalidArgument, 0};
+    }
+    if (orientation == 1u) {
+        return Error::ok();
+    }
+
+    const usize w = img.width;
+    const usize h = img.height;
+    const usize bps = sample_byte_size(img.sample_type);
+    const usize px_bytes = as<usize>(img.channels) * bps;
+    if (px_bytes == 0 || w > Limits<usize>::kMax / h || (w * h) > Limits<usize>::kMax / px_bytes) [[unlikely]] {
+        return Error{ErrorCode::OutOfRange, 0};
+    }
+    const usize total_bytes = w * h * px_bytes;
+    if (img.pixels.size() < total_bytes) [[unlikely]] {
+        return Error{ErrorCode::InvalidData, 0};
+    }
+
+    u8* data = img.pixels.data();
+    const usize row_bytes = w * px_bytes;
+
+    // Orientations 2, 3, 4 preserve (width, height) and execute strictly in-place with zero allocations!
+    if (orientation == 2u) {
+        const usize half_w = w / 2u;
+        for (usize r = 0; r < h; ++r) {
+            u8* row = data + r * row_bytes;
+            for (usize c = 0; c < half_w; ++c) {
+                swap_bytes_small(row + c * px_bytes, row + (w - 1u - c) * px_bytes, px_bytes);
+            }
+        }
+        return Error::ok();
+    }
+    if (orientation == 3u) {
+        const usize num_px = w * h;
+        const usize half_px = num_px / 2u;
+        for (usize i = 0; i < half_px; ++i) {
+            swap_bytes_small(data + i * px_bytes, data + (num_px - 1u - i) * px_bytes, px_bytes);
+        }
+        return Error::ok();
+    }
+    if (orientation == 4u) {
+        u8 row_chunk[256];
+        const usize half_h = h / 2u;
+        for (usize r = 0; r < half_h; ++r) {
+            u8* top = data + r * row_bytes;
+            u8* bot = data + (h - 1u - r) * row_bytes;
+            usize off = 0;
+            while (off < row_bytes) {
+                const usize chunk = ((row_bytes - off) < sizeof(row_chunk)) ? (row_bytes - off) : sizeof(row_chunk);
+                mem_copy(row_chunk, top + off, chunk);
+                mem_copy(top + off, bot + off, chunk);
+                mem_copy(bot + off, row_chunk, chunk);
+                off += chunk;
+            }
+        }
+        return Error::ok();
+    }
+
+    // Orientations 5..8 swap width & height using L1-cache-friendly 32x32 tiles.
+    Allocator* dst_alloc = alloc ? alloc : img.pixels.allocator();
+    Array<u8> rotated(total_bytes, u8{0}, dst_alloc);
+    transpose_orient_tiled(data, rotated.data(), w, h, px_bytes, orientation);
+    img.pixels = keel::move(rotated);
+    const u32 old_w = img.width;
+    img.width = img.height;
+    img.height = old_w;
+    return Error::ok();
+}
+
+} // namespace detail
+
 Result<Image> apply_exif_orientation(const Image& img, u8 orientation, Allocator* alloc) {
     if (img.width == 0 || img.height == 0 || img.channels == 0 || img.pixels.empty()) [[unlikely]] {
         return ErrorCode::InvalidArgument;
@@ -206,8 +336,10 @@ Result<Image> apply_exif_orientation(const Image& img, u8 orientation, Allocator
         return ErrorCode::InvalidArgument;
     }
     Allocator* dst_alloc = alloc ? alloc : img.pixels.allocator();
-    if (orientation == 1u) {
-        return img.clone(dst_alloc);
+    if (orientation <= 4u) {
+        Image copy = img.clone(dst_alloc);
+        KEEL_TRY(detail::orient_image_in_place(copy, orientation, dst_alloc));
+        return copy;
     }
 
     const usize w = img.width;
@@ -222,64 +354,15 @@ Result<Image> apply_exif_orientation(const Image& img, u8 orientation, Allocator
         return ErrorCode::InvalidData;
     }
 
-    const bool swap_wh = (orientation >= 5u);
-    const u32 out_w = swap_wh ? img.height : img.width;
-    const u32 out_h = swap_wh ? img.width : img.height;
-
     Image out(dst_alloc);
-    out.width = out_w;
-    out.height = out_h;
+    out.width = img.height;
+    out.height = img.width;
     out.channels = img.channels;
     out.sample_type = img.sample_type;
     out.palette_bits = img.palette_bits;
     out.pixels = Array<u8>(total_bytes, u8{0}, dst_alloc);
     out.palette = img.palette.clone(dst_alloc);
-
-    const u8* src = img.pixels.data();
-    u8* dst = out.pixels.data();
-    const usize out_stride = as<usize>(out_w) * px_bytes;
-
-    for (usize sr = 0; sr < h; ++sr) {
-        const u8* srow = src + sr * w * px_bytes;
-        for (usize sc = 0; sc < w; ++sc) {
-            usize dr = sr;
-            usize dc = sc;
-            switch (orientation) {
-                case 2u:
-                    dr = sr;
-                    dc = w - 1u - sc;
-                    break;
-                case 3u:
-                    dr = h - 1u - sr;
-                    dc = w - 1u - sc;
-                    break;
-                case 4u:
-                    dr = h - 1u - sr;
-                    dc = sc;
-                    break;
-                case 5u:
-                    dr = sc;
-                    dc = sr;
-                    break;
-                case 6u:
-                    dr = sc;
-                    dc = h - 1u - sr;
-                    break;
-                case 7u:
-                    dr = w - 1u - sc;
-                    dc = h - 1u - sr;
-                    break;
-                case 8u:
-                    dr = w - 1u - sc;
-                    dc = sr;
-                    break;
-                default:
-                    break;
-            }
-            mem_copy(dst + dr * out_stride + dc * px_bytes, srow + sc * px_bytes, px_bytes);
-        }
-    }
-
+    detail::transpose_orient_tiled(img.pixels.data(), out.pixels.data(), w, h, px_bytes, orientation);
     return out;
 }
 
@@ -421,6 +504,8 @@ Result<ImageInfo> peek_image(ByteRef bytes, ImageFormat hint, Allocator* alloc) 
             return peek_pnm(bytes);
         case ImageFormat::Gif:
             return peek_gif(bytes, alloc);
+        case ImageFormat::Webp:
+            return peek_webp(bytes);
         case ImageFormat::Unknown:
             break;
     }
@@ -497,6 +582,8 @@ Result<Image> decode_image(ByteRef bytes, const ImageDecodeOptions& opts, Alloca
             return decode_bmp(bytes, opts, alloc);
         case ImageFormat::Gif:
             return decode_gif(bytes, opts, alloc);
+        case ImageFormat::Webp:
+            return decode_webp(bytes, opts, alloc);
         case ImageFormat::Pnm:
             return decode_pnm(bytes, opts, alloc);
         case ImageFormat::Tga:
@@ -613,6 +700,11 @@ Result<Array<u8>> encode_image(
                                         .subformat = opts.pnm_subformat,
                                     },
                               alloc);
+        case ImageFormat::Webp:
+            return encode_webp(view, WebpEncodeOptions{
+                                         .effort = opts.webp_effort,
+                                     },
+                               alloc);
         case ImageFormat::Gif:
             return ErrorCode::NotSupported;
         case ImageFormat::Unknown:

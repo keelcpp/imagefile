@@ -2,6 +2,24 @@
 
 All notable changes to `keelcpp/imagefile` are documented in this file.
 
+## [1.2.0] - 2026-11-30
+
+### Added
+- **Full native pure-C++20 WebP codec (`keel/imagefile.h`, `src/webp.cpp`, `src/image.cpp`)**:
+  - `ImageFormat::Webp` (with alias `ImageFormat::WebP`), `peek_webp`, `decode_webp`, `WebpEncodeOptions`, and `encode_webp`, wired into `sniff_image_format`, `peek_image`, `decode_image`, `decode_image_rgba8`, `read_image`, `read_image_rgba8`, `encode_image`, and `write_image` (`.webp`).
+  - RIFF `WEBP` container parser supporting `VP8L`, `VP8 `, `VP8X`, `ALPH`, `EXIF`, and animated `ANIM`/`ANMF` multi-frame compositing (`opts.page`).
+  - Complete **VP8L** lossless decoder (simple & canonical Huffman prefix groups, Meta-Huffman subimages, ColorCache `1..11` bits, LZ77 + 120 2D plane distance codes, and all 4 inverse transforms: 14-mode Predictor, CrossColor, SubtractGreen, and ColorIndexing 1/2/4/8-pixel palette bundling).
+  - Complete **ALPH** alpha-plane decoder (uncompressed & lossless VP8L substream + Horizontal, Vertical, and Gradient spatial unfiltering).
+  - Complete **RFC 6386 VP8** lossy intra keyframe decoder (boolean arithmetic coder, segmentation, `1/2/4/8` token partitions, quantizer tables & deltas, token probability updates, `16x16` + 10-mode `4x4` `B_PRED` intra prediction, `IWHT` + `IDCT`, normal & simple in-loop deblocking filters, and 9:3:3:1 triangle 4:2:0 chroma upsampling + BT.601 YUV-to-RGB/RGBA).
+  - Native lossless **VP8L WebP encoder** (`encode_webp`, SubtractGreen decorrelation + LZ77 + ColorCache + canonical Huffman).
+- **PNG `eXIf` chunk support (`src/png.cpp`)**:
+  - `peek_png` and `decode_png` now parse PNG `eXIf` chunks (`"II"` & `"MM"` TIFF headers as well as `"Exif\0\0"`-prefixed payloads) and apply `opts.apply_exif_orientation`.
+
+### Performance
+- **In-place & cache-tiled EXIF orientation (`src/image.cpp`, `src/jpeg.cpp`, `src/png.cpp`, `src/tiff.cpp`, `src/webp.cpp`)**:
+  - Orientations `2`, `3`, and `4` (horizontal mirror, 180° rotation, vertical mirror) now execute **in-place with zero extra pixel-buffer allocations**.
+  - Orientations `5..8` (transpose, 90° CW, transverse, 270° CW) now use `32x32` L1-cache-friendly block tiling.
+
 ## [1.1.0] - 2026-11-30
 
 ### Added

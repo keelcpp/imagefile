@@ -156,15 +156,10 @@ struct ValidatedView {
     return ValidatedView{.tight_row_bytes = tight_row, .stride_bytes = stride};
 }
 
-// Parses a JPEG APP1 Exif payload (`"Exif\0\0"` + embedded TIFF IFD0) for tag 0x0112 (Orientation).
-// Returns 1..8 if present and valid, or 0 if not an Exif segment or Orientation tag is absent.
-[[nodiscard]] inline u8 parse_jpeg_exif_orientation(const u8* seg, usize payload_len) noexcept {
-    if (payload_len < 14u) return 0u;
-    if (seg[0] != 'E' || seg[1] != 'x' || seg[2] != 'i' || seg[3] != 'f' || seg[4] != 0u || seg[5] != 0u) {
-        return 0u;
-    }
-    const u8* tiff = seg + 6u;
-    const usize tiff_len = payload_len - 6u;
+// Parses a raw TIFF/Exif block (`"II\x2A\0"` or `"MM\0\x2A"` + IFD0) for tag 0x0112 (Orientation).
+// Returns 1..8 if present and valid, or 0 if not a valid TIFF header or Orientation tag is absent.
+[[nodiscard]] inline u8 parse_tiff_exif_orientation(const u8* tiff, usize tiff_len) noexcept {
+    if (tiff_len < 8u) return 0u;
     bool be = false;
     if (tiff[0] == 'I' && tiff[1] == 'I' && tiff[2] == 42u && tiff[3] == 0u) {
         be = false;
@@ -198,5 +193,28 @@ struct ValidatedView {
     }
     return 0u;
 }
+
+// Parses a JPEG APP1 Exif payload (`"Exif\0\0"` + embedded TIFF IFD0) for tag 0x0112 (Orientation).
+[[nodiscard]] inline u8 parse_jpeg_exif_orientation(const u8* seg, usize payload_len) noexcept {
+    if (payload_len < 14u) return 0u;
+    if (seg[0] != 'E' || seg[1] != 'x' || seg[2] != 'i' || seg[3] != 'f' || seg[4] != 0u || seg[5] != 0u) {
+        return 0u;
+    }
+    return parse_tiff_exif_orientation(seg + 6u, payload_len - 6u);
+}
+
+// Parses an Exif payload that may start either directly with a TIFF header (`PNG eXIf` / `WebP EXIF`)
+// or with a 6-byte `"Exif\0\0"` prefix (emitted by some cameras/tools in WebP `EXIF` chunks).
+[[nodiscard]] inline u8 parse_exif_orientation_flexible(const u8* payload, usize len) noexcept {
+    if (len >= 14u && payload[0] == 'E' && payload[1] == 'x' && payload[2] == 'i' && payload[3] == 'f' &&
+        payload[4] == 0u && payload[5] == 0u) {
+        return parse_tiff_exif_orientation(payload + 6u, len - 6u);
+    }
+    return parse_tiff_exif_orientation(payload, len);
+}
+
+// Applies EXIF orientation `1..8` to `img` in-place when dimensions do not swap (`1..4`: zero allocations!)
+// and via 32x32 cache-tiled transpose/rotation when `width` and `height` swap (`5..8`).
+[[nodiscard]] Error orient_image_in_place(Image& img, u8 orientation, Allocator* alloc = nullptr);
 
 } // namespace keel::imagefile::detail

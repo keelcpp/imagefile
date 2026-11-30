@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(keel_imagefile VERSION 1.1.0 LANGUAGES CXX)
+project(keel_imagefile VERSION 1.2.0 LANGUAGES CXX)
 
 option(KEEL_IMAGEFILE_NO_EXCEPTIONS_RTTI "Compile keel_imagefile without C++ exceptions and RTTI" OFF)
 option(KEEL_IMAGEFILE_BUILD_TESTS "Build keel_imagefile unit tests and header purity checks" ${PROJECT_IS_TOP_LEVEL})
@@ -55,6 +55,7 @@ add_library(keel_imagefile STATIC
     src/tga.cpp
     src/pnm.cpp
     src/gif.cpp
+    src/webp.cpp
 )
 add_library(keel::imagefile ALIAS keel_imagefile)
 
