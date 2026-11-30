@@ -1123,13 +1123,13 @@ void test_tiff_roundtrips() {
         auto t0 = encode_tiff(p0, TiffEncodeOptions{.compression = TiffCompression::None});
         TEST_CHECK(t0.is_ok() && (*t0)[2] == 42u);
 
-        auto t1 = encode_tiff(p1, TiffEncodeOptions{.compression = TiffCompression::Lzw}, *t0);
+        auto t1 = encode_tiff(p1, *t0, TiffEncodeOptions{.compression = TiffCompression::Lzw});
         TEST_CHECK(t1.is_ok() && (*t1)[2] == 42u);
         auto cnt2 = tiff_page_count(*t1);
         TEST_CHECK(cnt2.is_ok() && *cnt2 == 2u);
 
         // Append page 2 with bigtiff=true -> upgrades existing 2 Classic pages to BigTIFF seamlessly!
-        auto t2 = encode_tiff(p2, TiffEncodeOptions{.compression = TiffCompression::Deflate, .bigtiff = true}, *t1);
+        auto t2 = encode_tiff(p2, *t1, TiffEncodeOptions{.compression = TiffCompression::Deflate, .bigtiff = true});
         TEST_CHECK(t2.is_ok() && (*t2)[2] == 43u);
         auto cnt3 = tiff_page_count(*t2);
         TEST_CHECK(cnt3.is_ok() && *cnt3 == 3u);
@@ -1341,21 +1341,21 @@ void test_file_io_and_robustness() {
         Allocator* a = arena.allocator();
         const usize used0 = arena.used();
 
-        auto png_b = encode_png(rgb, PngEncodeOptions{.allocator = a});
+        auto png_b = encode_png(rgb, {}, a);
         TEST_CHECK(png_b.is_ok() && png_b->allocator() == a);
         TEST_CHECK(arena.used() > used0);
 
-        auto png_d = decode_png(*png_b, ImageDecodeOptions{.allocator = a});
+        auto png_d = decode_png(*png_b, {}, a);
         TEST_CHECK(png_d.is_ok() && png_d->pixels.allocator() == a && png_d->pixels == rgb.pixels);
 
-        auto tif_b = encode_tiff(rgb, TiffEncodeOptions{.compression = TiffCompression::Lzw, .allocator = a});
+        auto tif_b = encode_tiff(rgb, TiffEncodeOptions{.compression = TiffCompression::Lzw}, a);
         TEST_CHECK(tif_b.is_ok() && tif_b->allocator() == a);
-        auto tif_d = decode_tiff(*tif_b, ImageDecodeOptions{.allocator = a});
+        auto tif_d = decode_tiff(*tif_b, {}, a);
         TEST_CHECK(tif_d.is_ok() && tif_d->pixels.allocator() == a && tif_d->pixels == rgb.pixels);
 
-        auto jpg_b = encode_jpeg(rgb, JpegEncodeOptions{.quality = 90, .allocator = a});
+        auto jpg_b = encode_jpeg(rgb, JpegEncodeOptions{.quality = 90}, a);
         TEST_CHECK(jpg_b.is_ok() && jpg_b->allocator() == a);
-        auto jpg_d = decode_jpeg(*jpg_b, ImageDecodeOptions{.allocator = a});
+        auto jpg_d = decode_jpeg(*jpg_b, {}, a);
         TEST_CHECK(jpg_d.is_ok() && jpg_d->pixels.allocator() == a);
 
         // MutImageView & ByteReader streaming peek/read & ImageWriteOptions
@@ -1384,7 +1384,7 @@ void test_file_io_and_robustness() {
 
         Image big_img = make_test_imagefile(256, 256, 3, SampleType::U8);
         auto big_png = encode_image(big_img, ImageFormat::Png,
-                                    ImageWriteOptions{.png_compression_level = 0, .allocator = a});
+                                    ImageWriteOptions{.png_compression_level = 0}, a);
         TEST_CHECK(big_png.is_ok() && big_png->size() > 100000u);
         if (big_png) {
             NonContigReader rdr;
@@ -1393,15 +1393,15 @@ void test_file_io_and_robustness() {
             TEST_CHECK(pk.is_ok() && pk->format == ImageFormat::Png && pk->width == 256u && pk->height == 256u);
             TEST_CHECK(rdr.total_read <= 65536u); // Prefix-only read!
 
-            auto rd = read_image(rdr, ImageDecodeOptions{.allocator = a});
+            auto rd = read_image(rdr, {}, a);
             TEST_CHECK(rd.is_ok() && rd->pixels == big_img.pixels);
         }
 
         String opts_tif = path_join(tmp_dir, "keel_img_write_opts.tif");
         Error w_err = write_image(opts_tif, mut_img,
-                                  ImageWriteOptions{.tiff_compression = TiffCompression::Deflate, .allocator = a});
+                                  ImageWriteOptions{.tiff_compression = TiffCompression::Deflate}, a);
         TEST_CHECK(w_err.is_ok());
-        auto r_tif = read_image(opts_tif, ImageDecodeOptions{.allocator = a});
+        auto r_tif = read_image(opts_tif, {}, a);
         TEST_CHECK(r_tif.is_ok() && r_tif->pixels == mut_img.pixels);
         (void)fs_remove(opts_tif);
     }
@@ -2019,7 +2019,7 @@ i32 cli_encode(StringRef fmt, u32 w, u32 h, u16 ch, SampleType st, StringRef in_
             auto ex = fs_read_file(out_img_path);
             if (ex) existing = keel::move(*ex);
         }
-        enc = encode_tiff(view, topts, existing);
+        enc = existing.empty() ? encode_tiff(view, topts) : encode_tiff(view, existing, topts);
     }
 
     if (!enc) {

@@ -138,7 +138,7 @@ Result<ImageInfo> peek_pnm(ArrayRef<u8> bytes) {
     return info;
 }
 
-Result<Image> decode_pnm(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
+Result<Image> decode_pnm(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const pnm_impl::PnmHeader hdr, pnm_impl::parse_pnm_header(bytes));
 
     const bool is_16bit = (hdr.maxval > 255u);
@@ -155,7 +155,7 @@ Result<Image> decode_pnm(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     const usize w = as<usize>(hdr.width);
     const usize h = as<usize>(hdr.height);
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     Image img;
     img.width = hdr.width;
     img.height = hdr.height;
@@ -254,7 +254,7 @@ Result<Image> decode_pnm(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     return img;
 }
 
-Result<Array<u8>> encode_pnm(const ImageView& view, const PnmEncodeOptions& opts) {
+Result<Array<u8>> encode_pnm(const ImageView& view, const PnmEncodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const detail::ValidatedView vv, detail::validate_image_view(view));
     if (view.sample_type != SampleType::U8 && view.sample_type != SampleType::U16) [[unlikely]] {
         return ErrorCode::NotSupported;
@@ -286,7 +286,7 @@ Result<Array<u8>> encode_pnm(const ImageView& view, const PnmEncodeOptions& opts
     const usize w = as<usize>(view.width);
     const usize h = as<usize>(view.height);
     const bool is_16bit = (view.sample_type == SampleType::U16);
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
 
     Array<u8> out(dst_alloc);
 

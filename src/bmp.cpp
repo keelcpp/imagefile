@@ -178,7 +178,7 @@ Result<ImageInfo> peek_bmp(ArrayRef<u8> bytes) {
     return info;
 }
 
-Result<Image> decode_bmp(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
+Result<Image> decode_bmp(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const bmp_impl::BmpHeader hdr, bmp_impl::parse_bmp_header(bytes));
 
     const usize len = bytes.size();
@@ -228,8 +228,8 @@ Result<Image> decode_bmp(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     const usize w = as<usize>(hdr.width);
     const usize h = as<usize>(hdr.height);
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
-    Image img;
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    Image img(dst_alloc);
     img.width = hdr.width;
     img.height = hdr.height;
     img.channels = out_channels;

@@ -262,7 +262,7 @@ Result<ImageInfo> peek_png(ArrayRef<u8> bytes) {
     return info;
 }
 
-Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
+Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const png_impl::PngIhdr ihdr, png_impl::parse_ihdr(bytes));
 
     const u16 channels = png_impl::color_type_channels(ihdr.color_type);
@@ -270,7 +270,7 @@ Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     KEEL_TRY_ASSIGN(const usize base_out_bytes,
                     detail::validate_decode_allocation(ihdr.width, ihdr.height, channels, sample_type, opts));
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
 
     Array<u8> idat_stream(scratch.allocator());
@@ -418,9 +418,9 @@ Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     keel::compress::InflateOptions inf_opts;
     inf_opts.expected_size_hint = expected_raw_bytes;
     inf_opts.max_output_bytes = (opts.max_bytes > 0) ? (expected_raw_bytes + 1024u) : 0u;
-    inf_opts.allocator = scratch.allocator();
 
-    KEEL_TRY_ASSIGN(Array<u8> raw_scanlines, keel::compress::zlib_decompress(idat_stream, inf_opts));
+    KEEL_TRY_ASSIGN(Array<u8> raw_scanlines,
+                    keel::compress::zlib_decompress(idat_stream, inf_opts, scratch.allocator()));
     if (raw_scanlines.size() < expected_raw_bytes) [[unlikely]] {
         return ErrorCode::InvalidData;
     }
@@ -568,7 +568,7 @@ Result<Image> decode_png(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     return img;
 }
 
-Result<Array<u8>> encode_png(const ImageView& view, const PngEncodeOptions& opts) {
+Result<Array<u8>> encode_png(const ImageView& view, const PngEncodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const detail::ValidatedView vv, detail::validate_image_view(view));
     if (view.width > 0x7FFFFFFFu || view.height > 0x7FFFFFFFu) [[unlikely]] {
         return ErrorCode::OutOfRange;
@@ -614,7 +614,7 @@ Result<Array<u8>> encode_png(const ImageView& view, const PngEncodeOptions& opts
         return ErrorCode::OutOfRange;
     }
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
 
     Array<u8> filtered(scratch.allocator());

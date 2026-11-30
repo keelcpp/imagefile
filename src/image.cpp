@@ -152,7 +152,7 @@ Result<Image> expand_palette(const Image& indexed, Allocator* alloc) {
     return out;
 }
 
-Result<ImageInfo> peek_image(ByteRef bytes, ImageFormat hint) {
+Result<ImageInfo> peek_image(ByteRef bytes, ImageFormat hint, Allocator* alloc) {
     if (bytes.empty()) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
@@ -168,7 +168,7 @@ Result<ImageInfo> peek_image(ByteRef bytes, ImageFormat hint) {
         case ImageFormat::Jpeg:
             return peek_jpeg(bytes);
         case ImageFormat::Tiff:
-            return peek_tiff(bytes);
+            return peek_tiff(bytes, alloc);
         case ImageFormat::Bmp:
             return peek_bmp(bytes);
         case ImageFormat::Tga:
@@ -176,7 +176,7 @@ Result<ImageInfo> peek_image(ByteRef bytes, ImageFormat hint) {
         case ImageFormat::Pnm:
             return peek_pnm(bytes);
         case ImageFormat::Gif:
-            return peek_gif(bytes);
+            return peek_gif(bytes, alloc);
         case ImageFormat::Unknown:
             break;
     }
@@ -195,7 +195,7 @@ Result<ImageInfo> peek_image(const ByteReader& reader, ImageFormat hint, Allocat
         return ErrorCode::EndOfFile;
     }
     if (ByteRef contig = reader.contiguous_view(); !contig.empty()) {
-        return peek_image(contig, hint);
+        return peek_image(contig, hint, alloc);
     }
 
     constexpr u64 kPeekPrefixCap = 65536ULL;
@@ -210,7 +210,7 @@ Result<ImageInfo> peek_image(const ByteReader& reader, ImageFormat hint, Allocat
 
     const ByteRef prefix = prefix_buf.slice(0, got);
     if (as<u64>(got) == total_size) {
-        return peek_image(prefix, hint);
+        return peek_image(prefix, hint, alloc);
     }
 
     ImageFormat fmt = sniff_image_format(prefix);
@@ -220,7 +220,7 @@ Result<ImageInfo> peek_image(const ByteReader& reader, ImageFormat hint, Allocat
 
     // Non-TIFF headers fit in the initial prefix unless JPEG APPn metadata exceeds 64 KiB.
     if (fmt != ImageFormat::Tiff) {
-        auto res = peek_image(prefix, hint);
+        auto res = peek_image(prefix, hint, alloc);
         if (res.is_ok() || res.error().code != ErrorCode::EndOfFile) {
             return res;
         }
@@ -233,10 +233,10 @@ Result<ImageInfo> peek_image(const ByteReader& reader, ImageFormat hint, Allocat
     Array<u8> full(full_len, u8{0}, scratch.allocator());
     mem_copy(full.data(), prefix.data(), got);
     KEEL_TRY(reader.read_exact(as<u64>(got), MutByteRef(full.data() + got, full_len - got)));
-    return peek_image(full, hint);
+    return peek_image(full, hint, alloc);
 }
 
-Result<Image> decode_image(ByteRef bytes, const ImageDecodeOptions& opts) {
+Result<Image> decode_image(ByteRef bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
     if (bytes.empty()) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
@@ -244,28 +244,28 @@ Result<Image> decode_image(ByteRef bytes, const ImageDecodeOptions& opts) {
     const ImageFormat fmt = sniff_image_format(bytes);
     switch (fmt) {
         case ImageFormat::Png:
-            return decode_png(bytes, opts);
+            return decode_png(bytes, opts, alloc);
         case ImageFormat::Tiff:
-            return decode_tiff(bytes, opts);
+            return decode_tiff(bytes, opts, alloc);
         case ImageFormat::Jpeg:
-            return decode_jpeg(bytes, opts);
+            return decode_jpeg(bytes, opts, alloc);
         case ImageFormat::Bmp:
-            return decode_bmp(bytes, opts);
+            return decode_bmp(bytes, opts, alloc);
         case ImageFormat::Gif:
-            return decode_gif(bytes, opts);
+            return decode_gif(bytes, opts, alloc);
         case ImageFormat::Pnm:
-            return decode_pnm(bytes, opts);
+            return decode_pnm(bytes, opts, alloc);
         case ImageFormat::Tga:
-            return decode_tga(bytes, opts);
+            return decode_tga(bytes, opts, alloc);
         case ImageFormat::Unknown:
             break;
     }
 
     // Fallback probe matching PNG -> BMP -> JPEG -> TGA
-    if (auto r = decode_png(bytes, opts); r.is_ok() || r.error().code == ErrorCode::OutOfRange) return r;
-    if (auto r = decode_bmp(bytes, opts); r.is_ok() || r.error().code == ErrorCode::OutOfRange) return r;
-    if (auto r = decode_jpeg(bytes, opts); r.is_ok() || r.error().code == ErrorCode::OutOfRange) return r;
-    if (auto r = decode_tga(bytes, opts); r.is_ok() || r.error().code == ErrorCode::OutOfRange) return r;
+    if (auto r = decode_png(bytes, opts, alloc); r.is_ok() || r.error().code == ErrorCode::OutOfRange) return r;
+    if (auto r = decode_bmp(bytes, opts, alloc); r.is_ok() || r.error().code == ErrorCode::OutOfRange) return r;
+    if (auto r = decode_jpeg(bytes, opts, alloc); r.is_ok() || r.error().code == ErrorCode::OutOfRange) return r;
+    if (auto r = decode_tga(bytes, opts, alloc); r.is_ok() || r.error().code == ErrorCode::OutOfRange) return r;
 
     return (bytes.size() < 4) ? ErrorCode::EndOfFile : ErrorCode::InvalidData;
 }
@@ -276,59 +276,60 @@ Result<ImageInfo> peek_image_file(StringRef path, Allocator* alloc) {
     return peek_image(fr, hint, alloc);
 }
 
-Result<Image> read_image(const ByteReader& reader, const ImageDecodeOptions& opts) {
+Result<Image> read_image(const ByteReader& reader, const ImageDecodeOptions& opts, Allocator* alloc) {
     const u64 total_size = reader.size();
     if (total_size == 0) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
     if (ByteRef contig = reader.contiguous_view(); !contig.empty()) {
-        return decode_image(contig, opts);
+        return decode_image(contig, opts, alloc);
     }
     if (total_size > as<u64>(Limits<usize>::kMax)) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
 
-    ArenaTemp scratch = get_scratch(opts.allocator);
+    ArenaTemp scratch = get_scratch(alloc);
     const usize full_len = as<usize>(total_size);
     Array<u8> bytes(full_len, u8{0}, scratch.allocator());
     KEEL_TRY(reader.read_exact(0, MutByteRef(bytes.data(), full_len)));
-    return decode_image(bytes, opts);
+    return decode_image(bytes, opts, alloc);
 }
 
-Result<Image> read_image(StringRef path, const ImageDecodeOptions& opts) {
-    ArenaTemp scratch = get_scratch(opts.allocator);
+Result<Image> read_image(StringRef path, const ImageDecodeOptions& opts, Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
     KEEL_TRY_ASSIGN(Array<u8> bytes, fs_read_file(path, scratch.allocator()));
-    return decode_image(bytes, opts);
+    return decode_image(bytes, opts, alloc);
 }
 
-Result<Array<u8>> encode_image(const ImageView& view, ImageFormat fmt, const ImageWriteOptions& opts) {
+Result<Array<u8>> encode_image(
+    const ImageView& view, ImageFormat fmt, const ImageWriteOptions& opts, Allocator* alloc) {
     switch (fmt) {
         case ImageFormat::Png:
             return encode_png(view, PngEncodeOptions{
                                         .compression_level = opts.png_compression_level,
-                                        .allocator = opts.allocator,
                                         .palette = opts.png_palette,
-                                    });
+                                    },
+                              alloc);
         case ImageFormat::Jpeg:
             return encode_jpeg(view, JpegEncodeOptions{
                                          .quality = opts.jpeg_quality,
-                                         .allocator = opts.allocator,
-                                     });
+                                     },
+                               alloc);
         case ImageFormat::Tiff:
             return encode_tiff(view, TiffEncodeOptions{
                                          .compression = opts.tiff_compression,
-                                         .allocator = opts.allocator,
                                          .bigtiff = opts.tiff_bigtiff,
-                                     });
+                                     },
+                               alloc);
         case ImageFormat::Bmp:
-            return encode_bmp(view, opts.allocator);
+            return encode_bmp(view, alloc);
         case ImageFormat::Tga:
-            return encode_tga(view, opts.allocator);
+            return encode_tga(view, alloc);
         case ImageFormat::Pnm:
             return encode_pnm(view, PnmEncodeOptions{
                                         .subformat = opts.pnm_subformat,
-                                        .allocator = opts.allocator,
-                                    });
+                                    },
+                              alloc);
         case ImageFormat::Gif:
             return ErrorCode::NotSupported;
         case ImageFormat::Unknown:
@@ -337,7 +338,7 @@ Result<Array<u8>> encode_image(const ImageView& view, ImageFormat fmt, const Ima
     return ErrorCode::InvalidArgument;
 }
 
-Error write_image(StringRef path, const ImageView& view, const ImageWriteOptions& opts) {
+Error write_image(StringRef path, const ImageView& view, const ImageWriteOptions& opts, Allocator* scratch_alloc) {
     StringRef ext = path_extension(path);
     if (ext.starts_with('.')) {
         ext.remove_prefix(1);
@@ -346,9 +347,8 @@ Error write_image(StringRef path, const ImageView& view, const ImageWriteOptions
         return Error{ErrorCode::InvalidArgument, 0};
     }
 
-    ArenaTemp scratch = get_scratch(opts.allocator);
+    ArenaTemp scratch = get_scratch(scratch_alloc);
     ImageWriteOptions local_opts = opts;
-    local_opts.allocator = scratch.allocator();
 
     ImageFormat fmt = image_impl::format_from_extension(ext);
     if (ext.equals_ignore_ascii_case("pbm") && local_opts.pnm_subformat == PnmSubformat::Auto) {
@@ -363,7 +363,7 @@ Error write_image(StringRef path, const ImageView& view, const ImageWriteOptions
         return Error{ErrorCode::NotSupported, 0};
     }
 
-    auto encoded = encode_image(view, fmt, local_opts);
+    auto encoded = encode_image(view, fmt, local_opts, scratch.allocator());
     if (encoded.is_err()) [[unlikely]] {
         return encoded.error();
     }

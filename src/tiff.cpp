@@ -594,14 +594,13 @@ struct TiffIfdInfo {
             const keel::compress::InflateOptions inf_opts{
                 .expected_size_hint = hint_bytes,
                 .max_output_bytes = max_out,
-                .allocator = alloc,
             };
-            auto res = keel::compress::zlib_decompress(ArrayRef<u8>(src, cnt), inf_opts);
+            auto res = keel::compress::zlib_decompress(ArrayRef<u8>(src, cnt), inf_opts, alloc);
             if (res.is_ok() || res.error().code == ErrorCode::OutOfRange) {
                 return res;
             }
             // Fallback for rare raw-Deflate TIFF strips without RFC 1950 wrapper.
-            return keel::compress::inflate_raw(ArrayRef<u8>(src, cnt), inf_opts);
+            return keel::compress::inflate_raw(ArrayRef<u8>(src, cnt), inf_opts, alloc);
         }
         default:
             return ErrorCode::NotSupported;
@@ -1126,12 +1125,12 @@ Result<u32> tiff_page_count(ArrayRef<u8> bytes) {
     return count;
 }
 
-Result<ImageInfo> peek_tiff(ArrayRef<u8> bytes) {
+Result<ImageInfo> peek_tiff(ArrayRef<u8> bytes, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const tiff_impl::ByteReader br, tiff_impl::open_tiff(bytes));
     KEEL_TRY_ASSIGN(const u32 pages, tiff_page_count(bytes));
     KEEL_TRY_ASSIGN(const usize ifd_off, tiff_impl::locate_ifd_for_page(br, 0u));
 
-    ArenaTemp scratch = get_scratch();
+    ArenaTemp scratch = get_scratch(alloc);
     KEEL_TRY_ASSIGN(const tiff_impl::TiffIfdInfo timg, tiff_impl::parse_ifd(br, ifd_off, scratch.arena()));
 
     if (timg.width == 0 || timg.height == 0 || timg.samples_per_pixel == 0 || timg.bits_per_sample == 0) [[unlikely]] {
@@ -1151,11 +1150,12 @@ Result<ImageInfo> peek_tiff(ArrayRef<u8> bytes) {
     };
 }
 
-Result<Image> decode_tiff(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
+Result<Image> decode_tiff(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const tiff_impl::ByteReader br, tiff_impl::open_tiff(bytes));
     KEEL_TRY_ASSIGN(const usize ifd_off, tiff_impl::locate_ifd_for_page(br, opts.page));
 
-    ArenaTemp scratch = get_scratch(opts.allocator);
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    ArenaTemp scratch = get_scratch(dst_alloc);
     KEEL_TRY_ASSIGN(const tiff_impl::TiffIfdInfo timg, tiff_impl::parse_ifd(br, ifd_off, scratch.arena()));
 
     if (timg.width == 0 || timg.height == 0 || timg.samples_per_pixel == 0) [[unlikely]] {
@@ -1198,7 +1198,7 @@ Result<Image> decode_tiff(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     const usize dst_row_bytes = W * S * bps;
 
     const bool will_expand = (opts.expand_indexed && timg.photometric == 3u);
-    Allocator* work_alloc = will_expand ? scratch.allocator() : opts.allocator;
+    Allocator* work_alloc = will_expand ? scratch.allocator() : dst_alloc;
 
     Image img;
     img.width = timg.width;
@@ -1410,12 +1410,17 @@ Result<Image> decode_tiff(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     }
 
     if (will_expand) {
-        return expand_palette(img, opts.allocator);
+        return expand_palette(img, dst_alloc);
     }
     return img;
 }
 
-Result<Array<u8>> encode_tiff(const ImageView& view, const TiffEncodeOptions& opts, ArrayRef<u8> append_to_existing) {
+Result<Array<u8>> encode_tiff(const ImageView& view, const TiffEncodeOptions& opts, Allocator* alloc) {
+    return encode_tiff(view, ByteRef{}, opts, alloc);
+}
+
+Result<Array<u8>> encode_tiff(
+    const ImageView& view, ByteRef append_to_existing, const TiffEncodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const detail::ValidatedView vv, detail::validate_image_view(view));
     if (view.channels != 1 && view.channels != 3 && view.channels != 4) [[unlikely]] {
         return ErrorCode::NotSupported;
@@ -1434,7 +1439,8 @@ Result<Array<u8>> encode_tiff(const ImageView& view, const TiffEncodeOptions& op
     }
     const usize raw_total = H * tight_row;
 
-    ArenaTemp scratch = get_scratch(opts.allocator);
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    ArenaTemp scratch = get_scratch(dst_alloc);
     Allocator* work_alloc = (raw_total <= 8ULL * 1024 * 1024) ? scratch.allocator() : nullptr;
 
     // Extract little-endian chunky scanlines.
@@ -1484,7 +1490,7 @@ Result<Array<u8>> encode_tiff(const ImageView& view, const TiffEncodeOptions& op
     }
 
     constexpr u64 kClassicLimit = 0xFFFFFFF0ULL;
-    Array<u8> out(opts.allocator);
+    Array<u8> out(dst_alloc);
     bool big_tiff = opts.bigtiff;
     usize prev_next_slot = 0;
 

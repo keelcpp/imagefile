@@ -90,7 +90,7 @@ Result<ImageInfo> peek_tga(ArrayRef<u8> bytes) {
     return info;
 }
 
-Result<Image> decode_tga(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
+Result<Image> decode_tga(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const tga_impl::TgaHeader hdr, tga_impl::parse_tga_header(bytes));
 
     const u16 out_channels = tga_impl::output_channels(hdr);
@@ -104,7 +104,7 @@ Result<Image> decode_tga(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
         return ErrorCode::EndOfFile;
     }
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
 
     Array<u8> cmap_rgba(scratch.allocator());

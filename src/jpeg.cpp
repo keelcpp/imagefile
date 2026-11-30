@@ -657,7 +657,9 @@ Result<ImageInfo> peek_jpeg(ArrayRef<u8> bytes) {
     return ErrorCode::EndOfFile;
 }
 
-Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
+Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    ArenaTemp prog_scratch = get_scratch(dst_alloc);
     const u8* data = bytes.data();
     const usize len = bytes.size();
     if (len < 2) [[unlikely]] {
@@ -863,7 +865,9 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
                     prog_blocks_w[ci] = prog_mcu_cols * comps[ci].h_samp;
                     prog_blocks_h[ci] = prog_mcu_rows * comps[ci].v_samp;
                     const usize n_coefs = as<usize>(prog_blocks_w[ci]) * as<usize>(prog_blocks_h[ci]) * 64u;
-                    prog_coefs[ci] = Array<i16>(n_coefs, i16{0}, opts.allocator);
+                    Allocator* coef_alloc =
+                        (n_coefs * sizeof(i16) <= 8ULL * 1024 * 1024) ? prog_scratch.allocator() : default_allocator();
+                    prog_coefs[ci] = Array<i16>(n_coefs, i16{0}, coef_alloc);
                 }
                 prog_allocated = true;
             }
@@ -1123,12 +1127,12 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     const u32 mcu_cols = (width + mcu_px_w - 1u) / mcu_px_w;
     const u32 mcu_rows = (height + mcu_px_h - 1u) / mcu_px_h;
 
-    Image img;
+    Image img(dst_alloc);
     img.width = width;
     img.height = height;
     img.channels = channels;
     img.sample_type = SampleType::U8;
-    img.pixels = Array<u8>(total_bytes, u8{0}, opts.allocator);
+    img.pixels = Array<u8>(total_bytes, u8{0}, dst_alloc);
 
     u8* dst = img.pixels.data();
     const usize row_stride = as<usize>(width) * as<usize>(channels);
@@ -1238,8 +1242,7 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
 
     // Subsampled 3-channel path: decode clamped 8-bit component planes so triangle (3:1 / 9:3:3:1)
     // chroma upsampling works seamlessly across MCU boundaries without block-edge seams.
-    ArenaTemp scratch = get_scratch(opts.allocator);
-    Allocator* plane_alloc = (total_bytes <= 8ULL * 1024 * 1024) ? scratch.allocator() : opts.allocator;
+    Allocator* plane_alloc = (total_bytes <= 8ULL * 1024 * 1024) ? prog_scratch.allocator() : default_allocator();
     u32 comp_w[3]{};
     u32 comp_h[3]{};
     Array<u8> comp_planes[3];
@@ -1364,7 +1367,7 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
     return img;
 }
 
-Result<Array<u8>> encode_jpeg(const ImageView& view, const JpegEncodeOptions& opts) {
+Result<Array<u8>> encode_jpeg(const ImageView& view, const JpegEncodeOptions& opts, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const detail::ValidatedView vv, detail::validate_image_view(view));
 
     if (view.sample_type != SampleType::U8) [[unlikely]] {
@@ -1404,7 +1407,7 @@ Result<Array<u8>> encode_jpeg(const ImageView& view, const JpegEncodeOptions& op
 
     const usize approx_bytes =
         640u + (as<usize>(view.width) * as<usize>(view.height) * view.channels) / 4u;
-    Array<u8> out(opts.allocator);
+    Array<u8> out(alloc);
     out.reserve(approx_bytes);
 
     // 1. SOI (0xFFD8)

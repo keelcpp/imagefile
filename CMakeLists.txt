@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(keel_imagefile VERSION 0.1.0 LANGUAGES CXX)
 
 option(KEEL_IMAGEFILE_NO_EXCEPTIONS_RTTI "Compile keel_imagefile without C++ exceptions and RTTI" OFF)
@@ -19,7 +19,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        cb3ae76d5e77343d164c51ddd2240ed1b891df9c
+        GIT_TAG        [main 09b2db0] Standardize keel core API 1.0  16 files changed, 202 insertions(+), 229 deletions(-) PUSHED keel -> 09b2db03456bb1ca0f59d2fdd08c4ba3b3ed7623 09b2db03456bb1ca0f59d2fdd08c4ba3b3ed7623
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -41,7 +41,7 @@ if(NOT TARGET keel::compress)
     FetchContent_Declare(
         keel_compress
         GIT_REPOSITORY https://github.com/keelcpp/compress.git
-        GIT_TAG        ea716ee350a74f0ea662b21759e9529450ed9832
+        GIT_TAG        [main 273b895] Standardize keel::compress API 1.0 and update upstream GIT_TAG  12 files changed, 265 insertions(+), 215 deletions(-) PUSHED compress -> 273b8958d01d76d3c3b9642117885f25607b1338 273b8958d01d76d3c3b9642117885f25607b1338
     )
     FetchContent_MakeAvailable(keel_compress)
 endif()
@@ -94,6 +94,10 @@ else()
     endif()
 endif()
 
+if(KEEL_IMAGEFILE_BUILD_TESTS)
+    enable_testing()
+endif()
+
 if(COMMAND keel_enforce_guidelines)
     keel_enforce_guidelines(keel_imagefile
         SCOPE ALL
@@ -135,8 +139,6 @@ install(FILES
 )
 
 if(KEEL_IMAGEFILE_BUILD_TESTS)
-    enable_testing()
-
     add_executable(test_imagefile tests/test_imagefile.cpp)
     target_link_libraries(test_imagefile PRIVATE keel::imagefile keel::compress)
     target_compile_definitions(test_imagefile PRIVATE

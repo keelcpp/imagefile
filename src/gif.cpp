@@ -344,8 +344,8 @@ struct GifStream {
 } // namespace gif_impl
 } // namespace
 
-Result<ImageInfo> peek_gif(ArrayRef<u8> bytes) {
-    ArenaTemp scratch = get_scratch();
+Result<ImageInfo> peek_gif(ArrayRef<u8> bytes, Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
     KEEL_TRY_ASSIGN(const gif_impl::GifStream stream, gif_impl::parse_gif_stream(bytes, scratch.allocator()));
     const gif_impl::GifFrameDesc& f0 = stream.frames[0];
 
@@ -369,8 +369,8 @@ Result<ImageInfo> peek_gif(ArrayRef<u8> bytes) {
     return info;
 }
 
-Result<Image> decode_gif(ArrayRef<u8> bytes, const ImageDecodeOptions& opts) {
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+Result<Image> decode_gif(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     ArenaTemp scratch = get_scratch(dst_alloc);
 
     KEEL_TRY_ASSIGN(const gif_impl::GifStream stream, gif_impl::parse_gif_stream(bytes, scratch.allocator()));
