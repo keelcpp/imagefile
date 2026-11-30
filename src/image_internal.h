@@ -156,4 +156,47 @@ struct ValidatedView {
     return ValidatedView{.tight_row_bytes = tight_row, .stride_bytes = stride};
 }
 
+// Parses a JPEG APP1 Exif payload (`"Exif\0\0"` + embedded TIFF IFD0) for tag 0x0112 (Orientation).
+// Returns 1..8 if present and valid, or 0 if not an Exif segment or Orientation tag is absent.
+[[nodiscard]] inline u8 parse_jpeg_exif_orientation(const u8* seg, usize payload_len) noexcept {
+    if (payload_len < 14u) return 0u;
+    if (seg[0] != 'E' || seg[1] != 'x' || seg[2] != 'i' || seg[3] != 'f' || seg[4] != 0u || seg[5] != 0u) {
+        return 0u;
+    }
+    const u8* tiff = seg + 6u;
+    const usize tiff_len = payload_len - 6u;
+    bool be = false;
+    if (tiff[0] == 'I' && tiff[1] == 'I' && tiff[2] == 42u && tiff[3] == 0u) {
+        be = false;
+    } else if (tiff[0] == 'M' && tiff[1] == 'M' && tiff[2] == 0u && tiff[3] == 42u) {
+        be = true;
+    } else {
+        return 0u;
+    }
+    const u32 ifd0_off = be ? read_u32_be(tiff + 4u) : read_u32_le(tiff + 4u);
+    if (ifd0_off < 8u || as<usize>(ifd0_off) + 2u > tiff_len) {
+        return 0u;
+    }
+    const u16 num_entries = be ? read_u16_be(tiff + ifd0_off) : read_u16_le(tiff + ifd0_off);
+    for (u16 i = 0; i < num_entries; ++i) {
+        const usize e = as<usize>(ifd0_off) + 2u + as<usize>(i) * 12u;
+        if (e + 12u > tiff_len) break;
+        const u16 tag = be ? read_u16_be(tiff + e) : read_u16_le(tiff + e);
+        if (tag == 0x0112u) {
+            const u16 type = be ? read_u16_be(tiff + e + 2u) : read_u16_le(tiff + e + 2u);
+            const u32 count = be ? read_u32_be(tiff + e + 4u) : read_u32_le(tiff + e + 4u);
+            u32 val = 0;
+            if (type == 3u && count >= 1u) {
+                val = be ? read_u16_be(tiff + e + 8u) : read_u16_le(tiff + e + 8u);
+            } else if (type == 4u && count >= 1u) {
+                val = be ? read_u32_be(tiff + e + 8u) : read_u32_le(tiff + e + 8u);
+            } else if (type == 1u && count >= 1u) {
+                val = tiff[e + 8u];
+            }
+            return (val >= 1u && val <= 8u) ? as<u8>(val) : u8{0};
+        }
+    }
+    return 0u;
+}
+
 } // namespace keel::imagefile::detail

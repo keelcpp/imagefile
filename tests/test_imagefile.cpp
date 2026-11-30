@@ -1891,6 +1891,189 @@ void test_spec_completeness() {
         }
         TEST_CHECK(decode_gif(gif, ImageDecodeOptions{.page = 3u}).is_err());
     }
+
+    // 5. K-04: convert_to_rgba8 across all 8 SampleTypes, 1..5 channels, padded row_stride_bytes, and decode_image_rgba8 zero-copy
+    {
+        // 1-ch U8 with custom row_stride_bytes (width=2, height=2, stride=4)
+        const u8 g8_pad[8] = {10u, 200u, 99u, 99u, 30u, 40u, 88u, 88u};
+        auto c_g8 = convert_to_rgba8(ImageView{2u, 2u, 1u, SampleType::U8, 4u, ArrayRef<u8>(g8_pad, 8)});
+        TEST_CHECK(c_g8.is_ok() && c_g8->width == 2u && c_g8->height == 2u && c_g8->channels == 4u);
+        if (c_g8) {
+            const u8 exp[16] = {10u, 10u, 10u, 255u, 200u, 200u, 200u, 255u,
+                                30u, 30u, 30u, 255u, 40u,  40u,  40u,  255u};
+            TEST_CHECK(c_g8->pixels == ArrayRef<u8>(exp, 16));
+        }
+
+        // 2-ch U16 (gray + alpha)
+        const u16 ga16[4] = {0u, 65535u, 65535u, 32768u};
+        auto c_ga16 = convert_to_rgba8(
+            ImageView{2u, 1u, 2u, SampleType::U16, 0u, ArrayRef<u8>(reinterpret_cast<const u8*>(ga16), sizeof(ga16))});
+        TEST_CHECK(c_ga16.is_ok());
+        if (c_ga16) {
+            TEST_CHECK(c_ga16->pixels[0] == 0u && c_ga16->pixels[3] == 255u);
+            TEST_CHECK(c_ga16->pixels[4] == 255u && c_ga16->pixels[7] == 128u);
+        }
+
+        // 3-ch U32, 1-ch I8, 1-ch I16, 1-ch I32, 3-ch F32, 4-ch F64, 5-ch U8
+        const u32 rgb32[3] = {0u, 2147483648u, 4294967295u};
+        auto c_u32 = convert_to_rgba8(
+            ImageView{1u, 1u, 3u, SampleType::U32, 0u, ArrayRef<u8>(reinterpret_cast<const u8*>(rgb32), sizeof(rgb32))});
+        TEST_CHECK(c_u32.is_ok() && c_u32->pixels[0] == 0u && c_u32->pixels[1] == 128u &&
+                   c_u32->pixels[2] == 255u && c_u32->pixels[3] == 255u);
+
+        const i8 s_i8[2] = {i8{-128}, i8{127}};
+        auto c_i8 = convert_to_rgba8(
+            ImageView{2u, 1u, 1u, SampleType::I8, 0u, ArrayRef<u8>(reinterpret_cast<const u8*>(s_i8), sizeof(s_i8))});
+        TEST_CHECK(c_i8.is_ok() && c_i8->pixels[0] == 0u && c_i8->pixels[4] == 255u);
+
+        const i16 s_i16[2] = {i16{-32768}, i16{32767}};
+        auto c_i16 = convert_to_rgba8(ImageView{2u, 1u, 1u, SampleType::I16, 0u,
+                                                ArrayRef<u8>(reinterpret_cast<const u8*>(s_i16), sizeof(s_i16))});
+        TEST_CHECK(c_i16.is_ok() && c_i16->pixels[0] == 0u && c_i16->pixels[4] == 255u);
+
+        const i32 s_i32[2] = {Limits<i32>::kMin, Limits<i32>::kMax};
+        auto c_i32 = convert_to_rgba8(ImageView{2u, 1u, 1u, SampleType::I32, 0u,
+                                                ArrayRef<u8>(reinterpret_cast<const u8*>(s_i32), sizeof(s_i32))});
+        TEST_CHECK(c_i32.is_ok() && c_i32->pixels[0] == 0u && c_i32->pixels[4] == 255u);
+
+        const f32 s_f32[3] = {-0.5f, 0.5f, 1.5f};
+        auto c_f32 = convert_to_rgba8(ImageView{1u, 1u, 3u, SampleType::F32, 0u,
+                                                ArrayRef<u8>(reinterpret_cast<const u8*>(s_f32), sizeof(s_f32))});
+        TEST_CHECK(c_f32.is_ok() && c_f32->pixels[0] == 0u && c_f32->pixels[1] == 128u &&
+                   c_f32->pixels[2] == 255u && c_f32->pixels[3] == 255u);
+
+        const f64 s_f64[4] = {0.0, 0.25, 1.0, 0.5};
+        auto c_f64 = convert_to_rgba8(ImageView{1u, 1u, 4u, SampleType::F64, 0u,
+                                                ArrayRef<u8>(reinterpret_cast<const u8*>(s_f64), sizeof(s_f64))});
+        TEST_CHECK(c_f64.is_ok() && c_f64->pixels[0] == 0u && c_f64->pixels[1] == 64u &&
+                   c_f64->pixels[2] == 255u && c_f64->pixels[3] == 128u);
+
+        const u8 ch5[5] = {11u, 22u, 33u, 44u, 99u};
+        auto c_ch5 = convert_to_rgba8(ImageView{1u, 1u, 5u, SampleType::U8, 0u, ArrayRef<u8>(ch5, 5)});
+        TEST_CHECK(c_ch5.is_ok() && c_ch5->pixels[0] == 11u && c_ch5->pixels[1] == 22u &&
+                   c_ch5->pixels[2] == 33u && c_ch5->pixels[3] == 44u);
+
+        // Zero-copy decode_image_rgba8 on RGBA8 PNG + indexed PNG expansion
+        const u8 rgba_src[8] = {10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u};
+        auto enc_rgba = encode_png(ImageView{2u, 1u, 4u, SampleType::U8, 0u, ArrayRef<u8>(rgba_src, 8)});
+        TEST_CHECK(enc_rgba.is_ok());
+        if (enc_rgba) {
+            usize alloc_count = 0;
+            Allocator ca{
+                .alloc = [](void* ctx, usize sz, usize al) noexcept -> void* {
+                    ++(*static_cast<usize*>(ctx));
+                    return default_allocator()->try_alloc_bytes(sz, al);
+                },
+                .realloc = [](void* ctx, void* p, usize osz, usize nsz, usize al) noexcept -> void* {
+                    ++(*static_cast<usize*>(ctx));
+                    return default_allocator()->try_realloc_bytes(p, osz, nsz, al);
+                },
+                .free = [](void*, void* p, usize sz, usize al) noexcept {
+                    default_allocator()->free_bytes(p, sz, al);
+                },
+                .ctx = &alloc_count,
+            };
+            auto dec_rgba = decode_image_rgba8(*enc_rgba, {}, &ca);
+            TEST_CHECK(dec_rgba.is_ok() && dec_rgba->channels == 4u &&
+                       dec_rgba->pixels == ArrayRef<u8>(rgba_src, 8));
+            // Only the single output pixel buffer allocation on `ca` (no extra conversion copy!)
+            TEST_CHECK(alloc_count == 1u);
+        }
+
+        const u8 idx_src[2] = {0u, 1u};
+        const u16 pal_src[6] = {12u, 34u, 56u, 78u, 90u, 123u};
+        auto enc_idx = encode_png(ImageView{2u, 1u, 1u, SampleType::U8, 0u, ArrayRef<u8>(idx_src, 2)},
+                                  PngEncodeOptions{.palette = ArrayRef<u16>(pal_src, 6)});
+        TEST_CHECK(enc_idx.is_ok());
+        if (enc_idx) {
+            auto dec_idx = decode_image_rgba8(*enc_idx);
+            TEST_CHECK(dec_idx.is_ok() && dec_idx->channels == 4u);
+            if (dec_idx) {
+                const u8 exp_idx[8] = {12u, 34u, 56u, 255u, 78u, 90u, 123u, 255u};
+                TEST_CHECK(dec_idx->pixels == ArrayRef<u8>(exp_idx, 8));
+            }
+        }
+    }
+
+    // 6. K-09: EXIF / TIFF Orientation (1..8) transforms, JPEG APP1 Exif ("II" & "MM"), and TIFF tag 274
+    {
+        // 3x2 1-channel image:
+        // row 0: [1, 2, 3]
+        // row 1: [4, 5, 6]
+        Image base;
+        base.width = 3u;
+        base.height = 2u;
+        base.channels = 1u;
+        base.sample_type = SampleType::U8;
+        const u8 px6[6] = {1u, 2u, 3u, 4u, 5u, 6u};
+        base.pixels = Array<u8>(ArrayRef<u8>(px6, 6));
+
+        auto o1 = apply_exif_orientation(base, 1u);
+        auto o2 = apply_exif_orientation(base, 2u);
+        auto o3 = apply_exif_orientation(base, 3u);
+        auto o4 = apply_exif_orientation(base, 4u);
+        auto o5 = apply_exif_orientation(base, 5u);
+        auto o6 = apply_exif_orientation(base, 6u);
+        auto o7 = apply_exif_orientation(base, 7u);
+        auto o8 = apply_exif_orientation(base, 8u);
+        TEST_CHECK(apply_exif_orientation(base, 0u).is_err());
+        TEST_CHECK(apply_exif_orientation(base, 9u).is_err());
+
+        const u8 e2[6] = {3u, 2u, 1u, 6u, 5u, 4u};
+        const u8 e3[6] = {6u, 5u, 4u, 3u, 2u, 1u};
+        const u8 e4[6] = {4u, 5u, 6u, 1u, 2u, 3u};
+        const u8 e5[6] = {1u, 4u, 2u, 5u, 3u, 6u}; // 2x3
+        const u8 e6[6] = {4u, 1u, 5u, 2u, 6u, 3u}; // 2x3 (90 CW)
+        const u8 e7[6] = {6u, 3u, 5u, 2u, 4u, 1u}; // 2x3
+        const u8 e8[6] = {3u, 6u, 2u, 5u, 1u, 4u}; // 2x3 (270 CW)
+        TEST_CHECK(o1.is_ok() && o1->width == 3u && o1->height == 2u && o1->pixels == ArrayRef<u8>(px6, 6));
+        TEST_CHECK(o2.is_ok() && o2->width == 3u && o2->height == 2u && o2->pixels == ArrayRef<u8>(e2, 6));
+        TEST_CHECK(o3.is_ok() && o3->width == 3u && o3->height == 2u && o3->pixels == ArrayRef<u8>(e3, 6));
+        TEST_CHECK(o4.is_ok() && o4->width == 3u && o4->height == 2u && o4->pixels == ArrayRef<u8>(e4, 6));
+        TEST_CHECK(o5.is_ok() && o5->width == 2u && o5->height == 3u && o5->pixels == ArrayRef<u8>(e5, 6));
+        TEST_CHECK(o6.is_ok() && o6->width == 2u && o6->height == 3u && o6->pixels == ArrayRef<u8>(e6, 6));
+        TEST_CHECK(o7.is_ok() && o7->width == 2u && o7->height == 3u && o7->pixels == ArrayRef<u8>(e7, 6));
+        TEST_CHECK(o8.is_ok() && o8->width == 2u && o8->height == 3u && o8->pixels == ArrayRef<u8>(e8, 6));
+
+        // Inject APP1 Exif ("MM" big-endian, orientation=6) right after SOI in a JPEG
+        Array<u8> gray_16x8(16u * 8u, u8{0});
+        for (u32 r = 0; r < 8u; ++r) {
+            for (u32 c = 0; c < 16u; ++c) {
+                gray_16x8[r * 16u + c] = (c < 8u) ? u8{20} : u8{230};
+            }
+        }
+        auto jpg_base = encode_jpeg(ImageView{16u, 8u, 1u, SampleType::U8, 0u, gray_16x8}, JpegEncodeOptions{.quality = 98});
+        TEST_CHECK(jpg_base.is_ok());
+        if (jpg_base) {
+            // APP1 payload: "Exif\0\0" (6) + "MM\0\x2A\0\0\0\x08" (8) + count=1 (2) + entry(0x0112, 3, 1, 6) (12) + next=0 (4) = 32 bytes
+            const u8 app1_seg[36] = {
+                0xFFu, 0xE1u, 0x00u, 34u,
+                'E', 'x', 'i', 'f', 0u, 0u,
+                'M', 'M', 0u, 42u, 0u, 0u, 0u, 8u,
+                0u, 1u,
+                0x01u, 0x12u, 0x00u, 0x03u, 0x00u, 0x00u, 0x00u, 0x01u, 0x00u, 0x06u, 0x00u, 0x00u,
+                0u, 0u, 0u, 0u
+            };
+            Array<u8> jpg_exif;
+            jpg_exif.append(ArrayRef<u8>(jpg_base->data(), 2u));
+            jpg_exif.append(ArrayRef<u8>(app1_seg, sizeof(app1_seg)));
+            jpg_exif.append(ArrayRef<u8>(jpg_base->data() + 2u, jpg_base->size() - 2u));
+
+            auto jinfo = peek_jpeg(jpg_exif);
+            TEST_CHECK(jinfo.is_ok() && jinfo->width == 16u && jinfo->height == 8u && jinfo->exif_orientation == 6u);
+
+            auto jraw = decode_jpeg(jpg_exif, ImageDecodeOptions{.apply_exif_orientation = false});
+            TEST_CHECK(jraw.is_ok() && jraw->width == 16u && jraw->height == 8u);
+
+            auto jrot = decode_image_rgba8(jpg_exif, ImageDecodeOptions{.apply_exif_orientation = true});
+            TEST_CHECK(jrot.is_ok() && jrot->width == 8u && jrot->height == 16u && jrot->channels == 4u);
+            if (jrot) {
+                // Top rows (dr=0..7) came from sc=0..7 (value ~20); bottom rows (dr=8..15) came from sc=8..15 (value ~230)
+                TEST_CHECK(jrot->pixels[0] < 50u);
+                TEST_CHECK(jrot->pixels[(15u * 8u + 4u) * 4u] > 200u);
+            }
+        }
+    }
 }
 
 const char* sample_type_name(SampleType st) noexcept {

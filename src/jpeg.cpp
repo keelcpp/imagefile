@@ -594,6 +594,10 @@ Result<ImageInfo> peek_jpeg(ArrayRef<u8> bytes) {
     }
 
     usize p = 2;
+    bool saw_sof = false;
+    bool saw_exif = false;
+    ImageInfo info{};
+
     while (p < len) {
         if (data[p] != 0xFFu) {
             ++p;
@@ -603,14 +607,15 @@ Result<ImageInfo> peek_jpeg(ArrayRef<u8> bytes) {
             ++p;
         }
         if (p >= len) [[unlikely]] {
-            return ErrorCode::EndOfFile;
+            return saw_sof ? Result<ImageInfo>(info) : Result<ImageInfo>(ErrorCode::EndOfFile);
         }
         const u8 marker = data[p++];
 
         if (jpeg_impl::is_standalone_marker(marker)) {
             continue;
         }
-        if (marker == 0xD9u || marker == 0xDAu) [[unlikely]] {
+        if (marker == 0xD9u || marker == 0xDAu) {
+            if (saw_sof) return info;
             return ErrorCode::InvalidData;
         }
         if (jpeg_impl::is_unsupported_sof_marker(marker)) [[unlikely]] {
@@ -618,17 +623,24 @@ Result<ImageInfo> peek_jpeg(ArrayRef<u8> bytes) {
         }
 
         if (p + 2 > len) [[unlikely]] {
-            return ErrorCode::EndOfFile;
+            return saw_sof ? Result<ImageInfo>(info) : Result<ImageInfo>(ErrorCode::EndOfFile);
         }
         const u16 seg_len = detail::read_u16_be(data + p);
         if (seg_len < 2) [[unlikely]] {
             return ErrorCode::InvalidData;
         }
         if (p + seg_len > len) [[unlikely]] {
-            return ErrorCode::EndOfFile;
+            return saw_sof ? Result<ImageInfo>(info) : Result<ImageInfo>(ErrorCode::EndOfFile);
         }
 
-        if (jpeg_impl::is_sof_marker(marker)) {
+        if (marker == 0xE1u && !saw_exif) {
+            const u8 ori = detail::parse_jpeg_exif_orientation(data + p + 2, as<usize>(seg_len) - 2u);
+            if (ori != 0u) {
+                info.exif_orientation = ori;
+                saw_exif = true;
+                if (saw_sof) return info;
+            }
+        } else if (jpeg_impl::is_sof_marker(marker) && !saw_sof) {
             if (seg_len < 8) [[unlikely]] {
                 return ErrorCode::InvalidData;
             }
@@ -639,22 +651,22 @@ Result<ImageInfo> peek_jpeg(ArrayRef<u8> bytes) {
             if (w == 0 || h == 0 || ch == 0 || precision == 0) [[unlikely]] {
                 return ErrorCode::InvalidData;
             }
-            return ImageInfo{
-                .format = ImageFormat::Jpeg,
-                .width = w,
-                .height = h,
-                .channels = ch,
-                .bits_per_sample = precision,
-                .sample_type = (precision <= 8) ? SampleType::U8 : SampleType::U16,
-                .has_palette = false,
-                .page_count = 1,
-            };
+            info.format = ImageFormat::Jpeg;
+            info.width = w;
+            info.height = h;
+            info.channels = ch;
+            info.bits_per_sample = precision;
+            info.sample_type = (precision <= 8) ? SampleType::U8 : SampleType::U16;
+            info.has_palette = false;
+            info.page_count = 1;
+            saw_sof = true;
+            if (saw_exif) return info;
         }
 
         p += seg_len;
     }
 
-    return ErrorCode::EndOfFile;
+    return saw_sof ? Result<ImageInfo>(info) : Result<ImageInfo>(ErrorCode::EndOfFile);
 }
 
 Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
@@ -709,6 +721,8 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
     usize sos_offset = 0;
     u16 restart_interval = 0;
     u16 baseline_scan_order[3] = {0, 1, 2};
+    u8 exif_orientation = 1;
+    bool saw_exif = false;
 
     while (p < len) {
         if (data[p] != 0xFFu) {
@@ -751,7 +765,13 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
         const u8* seg = data + p + 2;
         const usize payload_len = as<usize>(seg_len) - 2u;
 
-        if (jpeg_impl::is_sof_marker(marker)) {
+        if (marker == 0xE1u && !saw_exif) {
+            const u8 ori = detail::parse_jpeg_exif_orientation(seg, payload_len);
+            if (ori != 0u) {
+                exif_orientation = ori;
+                saw_exif = true;
+            }
+        } else if (jpeg_impl::is_sof_marker(marker)) {
             if (marker == 0xC2u) {
                 is_progressive = true;
                 is_multi_scan = true;
@@ -1237,6 +1257,12 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
                 ++mcu_count;
             }
         }
+        if (opts.apply_exif_orientation && exif_orientation >= 2u && exif_orientation <= 8u) {
+            if (exif_orientation >= 5u) {
+                KEEL_TRY(detail::validate_decode_allocation(img.height, img.width, img.channels, img.sample_type, opts));
+            }
+            return apply_exif_orientation(img, exif_orientation, dst_alloc);
+        }
         return img;
     }
 
@@ -1364,6 +1390,12 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
         }
     }
 
+    if (opts.apply_exif_orientation && exif_orientation >= 2u && exif_orientation <= 8u) {
+        if (exif_orientation >= 5u) {
+            KEEL_TRY(detail::validate_decode_allocation(img.height, img.width, img.channels, img.sample_type, opts));
+        }
+        return apply_exif_orientation(img, exif_orientation, dst_alloc);
+    }
     return img;
 }
 

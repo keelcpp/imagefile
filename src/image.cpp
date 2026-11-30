@@ -11,6 +11,52 @@ namespace image_impl {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' || c == '#';
 }
 
+[[nodiscard]] inline u8 sample_to_u8(const u8* p, SampleType st) noexcept {
+    switch (st) {
+        case SampleType::U8:
+            return p[0];
+        case SampleType::U16: {
+            const u16 v = detail::read_u16_native(p);
+            return as<u8>((as<u32>(v) * 255u + 32767u) / 65535u);
+        }
+        case SampleType::U32: {
+            const u32 v = detail::read_u32_native(p);
+            return as<u8>((as<u64>(v) * 255ULL + 2147483647ULL) / 4294967295ULL);
+        }
+        case SampleType::I8: {
+            const i8 v = as<i8>(p[0]);
+            return as<u8>(as<i32>(v) + 128);
+        }
+        case SampleType::I16: {
+            i16 v = 0;
+            mem_copy(&v, p, 2);
+            const u32 u = as<u32>(as<i32>(v) + 32768);
+            return as<u8>((u * 255u + 32767u) / 65535u);
+        }
+        case SampleType::I32: {
+            i32 v = 0;
+            mem_copy(&v, p, 4);
+            const u64 u = as<u64>(as<i64>(v) + 2147483648LL);
+            return as<u8>((u * 255ULL + 2147483647ULL) / 4294967295ULL);
+        }
+        case SampleType::F32: {
+            f32 v = 0.0f;
+            mem_copy(&v, p, 4);
+            if (!(v > 0.0f)) return 0u;
+            if (v >= 1.0f) return 255u;
+            return as<u8>(v * 255.0f + 0.5f);
+        }
+        case SampleType::F64: {
+            f64 v = 0.0;
+            mem_copy(&v, p, 8);
+            if (!(v > 0.0)) return 0u;
+            if (v >= 1.0) return 255u;
+            return as<u8>(v * 255.0 + 0.5);
+        }
+    }
+    return 0u;
+}
+
 [[nodiscard]] ImageFormat format_from_extension(StringRef ext) noexcept {
     if (ext.starts_with('.')) {
         ext.remove_prefix(1);
@@ -146,6 +192,204 @@ Result<Image> expand_palette(const Image& indexed, Allocator* alloc) {
             detail::write_u16_native(dst + (i * 3u + 0u) * 2u, r);
             detail::write_u16_native(dst + (i * 3u + 1u) * 2u, g);
             detail::write_u16_native(dst + (i * 3u + 2u) * 2u, b);
+        }
+    }
+
+    return out;
+}
+
+Result<Image> apply_exif_orientation(const Image& img, u8 orientation, Allocator* alloc) {
+    if (img.width == 0 || img.height == 0 || img.channels == 0 || img.pixels.empty()) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+    if (orientation < 1u || orientation > 8u) [[unlikely]] {
+        return ErrorCode::InvalidArgument;
+    }
+    Allocator* dst_alloc = alloc ? alloc : img.pixels.allocator();
+    if (orientation == 1u) {
+        return img.clone(dst_alloc);
+    }
+
+    const usize w = img.width;
+    const usize h = img.height;
+    const usize bps = sample_byte_size(img.sample_type);
+    const usize px_bytes = as<usize>(img.channels) * bps;
+    if (px_bytes == 0 || w > Limits<usize>::kMax / h || (w * h) > Limits<usize>::kMax / px_bytes) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    const usize total_bytes = w * h * px_bytes;
+    if (img.pixels.size() < total_bytes) [[unlikely]] {
+        return ErrorCode::InvalidData;
+    }
+
+    const bool swap_wh = (orientation >= 5u);
+    const u32 out_w = swap_wh ? img.height : img.width;
+    const u32 out_h = swap_wh ? img.width : img.height;
+
+    Image out(dst_alloc);
+    out.width = out_w;
+    out.height = out_h;
+    out.channels = img.channels;
+    out.sample_type = img.sample_type;
+    out.palette_bits = img.palette_bits;
+    out.pixels = Array<u8>(total_bytes, u8{0}, dst_alloc);
+    out.palette = img.palette.clone(dst_alloc);
+
+    const u8* src = img.pixels.data();
+    u8* dst = out.pixels.data();
+    const usize out_stride = as<usize>(out_w) * px_bytes;
+
+    for (usize sr = 0; sr < h; ++sr) {
+        const u8* srow = src + sr * w * px_bytes;
+        for (usize sc = 0; sc < w; ++sc) {
+            usize dr = sr;
+            usize dc = sc;
+            switch (orientation) {
+                case 2u:
+                    dr = sr;
+                    dc = w - 1u - sc;
+                    break;
+                case 3u:
+                    dr = h - 1u - sr;
+                    dc = w - 1u - sc;
+                    break;
+                case 4u:
+                    dr = h - 1u - sr;
+                    dc = sc;
+                    break;
+                case 5u:
+                    dr = sc;
+                    dc = sr;
+                    break;
+                case 6u:
+                    dr = sc;
+                    dc = h - 1u - sr;
+                    break;
+                case 7u:
+                    dr = w - 1u - sc;
+                    dc = h - 1u - sr;
+                    break;
+                case 8u:
+                    dr = w - 1u - sc;
+                    dc = sr;
+                    break;
+                default:
+                    break;
+            }
+            mem_copy(dst + dr * out_stride + dc * px_bytes, srow + sc * px_bytes, px_bytes);
+        }
+    }
+
+    return out;
+}
+
+Result<Image> convert_to_rgba8(ImageView src, Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const detail::ValidatedView vv, detail::validate_image_view(src));
+
+    const usize w = src.width;
+    const usize h = src.height;
+    if (w > Limits<usize>::kMax / h) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    const usize num_pixels = w * h;
+    if (num_pixels > Limits<usize>::kMax / 4u) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    const usize out_bytes = num_pixels * 4u;
+
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    Image out(dst_alloc);
+    out.width = src.width;
+    out.height = src.height;
+    out.channels = 4u;
+    out.sample_type = SampleType::U8;
+    out.palette_bits = 0u;
+    out.pixels = Array<u8>(out_bytes, u8{0}, dst_alloc);
+
+    const u8* sbase = src.pixels.data();
+    u8* dbase = out.pixels.data();
+    const usize s_stride = vv.stride_bytes;
+    const usize d_stride = w * 4u;
+    const u16 ch = src.channels;
+
+    if (src.sample_type == SampleType::U8) {
+        if (ch == 4u && s_stride == d_stride) {
+            mem_copy(dbase, sbase, out_bytes);
+            return out;
+        }
+        for (usize r = 0; r < h; ++r) {
+            const u8* sp = sbase + r * s_stride;
+            u8* dp = dbase + r * d_stride;
+            if (ch == 1u) {
+                for (usize c = 0; c < w; ++c) {
+                    const u8 v = sp[c];
+                    dp[c * 4u + 0u] = v;
+                    dp[c * 4u + 1u] = v;
+                    dp[c * 4u + 2u] = v;
+                    dp[c * 4u + 3u] = 255u;
+                }
+            } else if (ch == 2u) {
+                for (usize c = 0; c < w; ++c) {
+                    const u8 v = sp[c * 2u + 0u];
+                    dp[c * 4u + 0u] = v;
+                    dp[c * 4u + 1u] = v;
+                    dp[c * 4u + 2u] = v;
+                    dp[c * 4u + 3u] = sp[c * 2u + 1u];
+                }
+            } else if (ch == 3u) {
+                for (usize c = 0; c < w; ++c) {
+                    dp[c * 4u + 0u] = sp[c * 3u + 0u];
+                    dp[c * 4u + 1u] = sp[c * 3u + 1u];
+                    dp[c * 4u + 2u] = sp[c * 3u + 2u];
+                    dp[c * 4u + 3u] = 255u;
+                }
+            } else if (ch == 4u) {
+                mem_copy(dp, sp, d_stride);
+            } else {
+                for (usize c = 0; c < w; ++c) {
+                    const u8* px = sp + c * ch;
+                    dp[c * 4u + 0u] = px[0];
+                    dp[c * 4u + 1u] = px[1];
+                    dp[c * 4u + 2u] = px[2];
+                    dp[c * 4u + 3u] = px[3];
+                }
+            }
+        }
+        return out;
+    }
+
+    const usize bps = sample_byte_size(src.sample_type);
+    const usize px_stride = as<usize>(ch) * bps;
+    const SampleType st = src.sample_type;
+
+    for (usize r = 0; r < h; ++r) {
+        const u8* sp = sbase + r * s_stride;
+        u8* dp = dbase + r * d_stride;
+        for (usize c = 0; c < w; ++c) {
+            const u8* px = sp + c * px_stride;
+            if (ch == 1u) {
+                const u8 v = image_impl::sample_to_u8(px, st);
+                dp[c * 4u + 0u] = v;
+                dp[c * 4u + 1u] = v;
+                dp[c * 4u + 2u] = v;
+                dp[c * 4u + 3u] = 255u;
+            } else if (ch == 2u) {
+                const u8 v = image_impl::sample_to_u8(px, st);
+                dp[c * 4u + 0u] = v;
+                dp[c * 4u + 1u] = v;
+                dp[c * 4u + 2u] = v;
+                dp[c * 4u + 3u] = image_impl::sample_to_u8(px + bps, st);
+            } else if (ch == 3u) {
+                dp[c * 4u + 0u] = image_impl::sample_to_u8(px, st);
+                dp[c * 4u + 1u] = image_impl::sample_to_u8(px + bps, st);
+                dp[c * 4u + 2u] = image_impl::sample_to_u8(px + 2u * bps, st);
+                dp[c * 4u + 3u] = 255u;
+            } else {
+                dp[c * 4u + 0u] = image_impl::sample_to_u8(px, st);
+                dp[c * 4u + 1u] = image_impl::sample_to_u8(px + bps, st);
+                dp[c * 4u + 2u] = image_impl::sample_to_u8(px + 2u * bps, st);
+                dp[c * 4u + 3u] = image_impl::sample_to_u8(px + 3u * bps, st);
+            }
         }
     }
 
@@ -299,6 +543,45 @@ Result<Image> read_image(StringRef path, const ImageDecodeOptions& opts, Allocat
     ArenaTemp scratch = get_scratch(alloc);
     KEEL_TRY_ASSIGN(Array<u8> bytes, fs_read_file(path, scratch.allocator()));
     return decode_image(bytes, opts, alloc);
+}
+
+Result<Image> decode_image_rgba8(ByteRef bytes, const ImageDecodeOptions& opts, Allocator* alloc) {
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    ImageDecodeOptions eff_opts = opts;
+    eff_opts.expand_indexed = true;
+
+    KEEL_TRY_ASSIGN(Image img, decode_image(bytes, eff_opts, dst_alloc));
+    KEEL_TRY(detail::validate_decode_allocation(img.width, img.height, 4u, SampleType::U8, eff_opts));
+
+    if (img.channels == 4u && img.sample_type == SampleType::U8 && !img.has_palette()) {
+        return img;
+    }
+    return convert_to_rgba8(img.view(), dst_alloc);
+}
+
+Result<Image> read_image_rgba8(const ByteReader& reader, const ImageDecodeOptions& opts, Allocator* alloc) {
+    const u64 total_size = reader.size();
+    if (total_size == 0) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+    if (ByteRef contig = reader.contiguous_view(); !contig.empty()) {
+        return decode_image_rgba8(contig, opts, alloc);
+    }
+    if (total_size > as<u64>(Limits<usize>::kMax)) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+
+    ArenaTemp scratch = get_scratch(alloc);
+    const usize full_len = as<usize>(total_size);
+    Array<u8> bytes(full_len, u8{0}, scratch.allocator());
+    KEEL_TRY(reader.read_exact(0, MutByteRef(bytes.data(), full_len)));
+    return decode_image_rgba8(bytes, opts, alloc);
+}
+
+Result<Image> read_image_rgba8(StringRef path, const ImageDecodeOptions& opts, Allocator* alloc) {
+    ArenaTemp scratch = get_scratch(alloc);
+    KEEL_TRY_ASSIGN(Array<u8> bytes, fs_read_file(path, scratch.allocator()));
+    return decode_image_rgba8(bytes, opts, alloc);
 }
 
 Result<Array<u8>> encode_image(

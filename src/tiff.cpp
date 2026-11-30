@@ -257,6 +257,7 @@ struct TiffIfdInfo {
     u16 planar_config = 1;
     u16 sample_format = 1;
     u16 predictor = 1;
+    u8 orientation = 1;
     u32 tile_width = 0;
     u32 tile_length = 0;
     ArenaArray<u64> strip_offsets;
@@ -339,6 +340,13 @@ struct TiffIfdInfo {
             }
             case 273: {
                 KEEL_TRY_ASSIGN(img.strip_offsets, read_entry_values(br, type, count, voff, e, arena));
+                break;
+            }
+            case 274: {
+                KEEL_TRY_ASSIGN(const u64 v, first_val());
+                if (v >= 1u && v <= 8u) {
+                    img.orientation = as<u8>(v);
+                }
                 break;
             }
             case 277: {
@@ -1147,6 +1155,7 @@ Result<ImageInfo> peek_tiff(ArrayRef<u8> bytes, Allocator* alloc) {
         .sample_type = st,
         .has_palette = (timg.photometric == 3u),
         .page_count = pages,
+        .exif_orientation = timg.orientation,
     };
 }
 
@@ -1409,8 +1418,24 @@ Result<Image> decode_tiff(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
         }
     }
 
+    const bool will_orient = (opts.apply_exif_orientation && timg.orientation >= 2u && timg.orientation <= 8u);
     if (will_expand) {
-        return expand_palette(img, dst_alloc);
+        Allocator* exp_alloc = will_orient ? scratch.allocator() : dst_alloc;
+        KEEL_TRY_ASSIGN(Image expanded, expand_palette(img, exp_alloc));
+        if (will_orient) {
+            if (timg.orientation >= 5u) {
+                KEEL_TRY(detail::validate_decode_allocation(expanded.height, expanded.width, expanded.channels,
+                                                            expanded.sample_type, opts));
+            }
+            return apply_exif_orientation(expanded, timg.orientation, dst_alloc);
+        }
+        return expanded;
+    }
+    if (will_orient) {
+        if (timg.orientation >= 5u) {
+            KEEL_TRY(detail::validate_decode_allocation(img.height, img.width, img.channels, img.sample_type, opts));
+        }
+        return apply_exif_orientation(img, timg.orientation, dst_alloc);
     }
     return img;
 }

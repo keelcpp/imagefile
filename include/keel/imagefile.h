@@ -59,6 +59,7 @@ struct ImageInfo {
     SampleType sample_type = SampleType::U8;
     bool has_palette = false;
     u32 page_count = 1;
+    u8 exif_orientation = 1; // EXIF / TIFF Orientation tag (1..8; 1 = normal top-left)
 };
 
 struct ImageDecodeOptions {
@@ -66,8 +67,9 @@ struct ImageDecodeOptions {
     u32 max_height = 65535;
     usize max_pixels = 256ULL * 1024 * 1024;
     usize max_bytes = 512ULL * 1024 * 1024;
-    u32 page = 0;                // 0-based IFD page index for multi-page TIFF
-    bool expand_indexed = false; // If true, indexed PNG/TIFF/GIF images expand to 3-channel RGB
+    u32 page = 0;                        // 0-based IFD/frame index for multi-page TIFF / GIF
+    bool expand_indexed = false;         // If true, indexed PNG/TIFF/GIF images expand to RGB/RGBA
+    bool apply_exif_orientation = false; // If true, physically transforms pixels for EXIF/TIFF orientation 2..8
 };
 
 struct ImageView {
@@ -189,6 +191,16 @@ struct Image {
 // (`SampleType::U8` when `palette_bits == 8`, `SampleType::U16` when `palette_bits == 16`).
 [[nodiscard]] Result<Image> expand_palette(const Image& indexed, Allocator* alloc = nullptr);
 
+// Applies an EXIF / TIFF Orientation transform (`1..8`) to `img` (`1` returns a clone; `5..8` swap width & height).
+[[nodiscard]] Result<Image> apply_exif_orientation(const Image& img, u8 orientation, Allocator* alloc = nullptr);
+
+// Converts any valid `ImageView` (`1..4+` channels, any `SampleType`) into a tightly packed 4-channel `U8` RGBA `Image`:
+//   - 1 channel:  (v, v, v, 255)
+//   - 2 channels: (v, v, v, a)
+//   - 3 channels: (r, g, b, 255)
+//   - >=4 channels: (r, g, b, a)
+[[nodiscard]] Result<Image> convert_to_rgba8(ImageView src, Allocator* alloc = nullptr);
+
 // Format sniffing & header inspection without decoding pixel payloads.
 [[nodiscard]] bool is_tiff_bytes(ByteRef bytes) noexcept;
 [[nodiscard]] ImageFormat sniff_image_format(ByteRef bytes) noexcept;
@@ -208,6 +220,10 @@ struct Image {
 
 // In-memory decoding.
 [[nodiscard]] Result<Image> decode_image(
+    ByteRef bytes, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+// Decodes any supported format (with `expand_indexed = true`) into a tightly packed 4-channel `U8` RGBA `Image`,
+// returning the decoded buffer zero-copy when it is already 4-channel `SampleType::U8`.
+[[nodiscard]] Result<Image> decode_image_rgba8(
     ByteRef bytes, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Image> decode_png(
     ByteRef bytes, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
@@ -229,6 +245,10 @@ struct Image {
 [[nodiscard]] Result<Image> read_image(
     const ByteReader& reader, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Image> read_image(
+    StringRef path, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Image> read_image_rgba8(
+    const ByteReader& reader, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Image> read_image_rgba8(
     StringRef path, const ImageDecodeOptions& opts = {}, Allocator* alloc = nullptr);
 
 // Encoding options & format encoders.
