@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
-project(keel_imagefile VERSION 1.2.0 LANGUAGES CXX)
+project(keel_imagefile VERSION 1.2.1 LANGUAGES CXX)
 
+option(KEEL_IMAGEFILE_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in keel_imagefile" ON)
 option(KEEL_IMAGEFILE_NO_EXCEPTIONS_RTTI "Compile keel_imagefile without C++ exceptions and RTTI" OFF)
 option(KEEL_IMAGEFILE_BUILD_TESTS "Build keel_imagefile unit tests and header purity checks" ${PROJECT_IS_TOP_LEVEL})
 option(KEEL_IMAGEFILE_UNITY_BUILD "Enable unity build on keel_imagefile" OFF)
@@ -46,7 +47,35 @@ if(NOT TARGET keel::compress)
     FetchContent_MakeAvailable(keel_compress)
 endif()
 
-add_library(keel_imagefile STATIC
+if(KEEL_IMAGEFILE_WITH_HIGHWAY)
+    if(NOT TARGET hwy)
+        find_package(hwy QUIET CONFIG)
+        if(TARGET hwy::hwy AND NOT TARGET hwy)
+            add_library(hwy ALIAS hwy::hwy)
+        endif()
+    endif()
+    if(NOT TARGET hwy)
+        include(FetchContent)
+        set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
+        set(_keel_imagefile_saved_warn_deprecated "${CMAKE_WARN_DEPRECATED}")
+        set(CMAKE_WARN_DEPRECATED OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            highway
+            GIT_REPOSITORY https://github.com/google/highway.git
+            GIT_TAG        1.2.0
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(highway)
+        if(DEFINED _keel_imagefile_saved_warn_deprecated AND NOT "${_keel_imagefile_saved_warn_deprecated}" STREQUAL "")
+            set(CMAKE_WARN_DEPRECATED "${_keel_imagefile_saved_warn_deprecated}" CACHE BOOL "" FORCE)
+        endif()
+    endif()
+endif()
+
+set(KEEL_IMAGEFILE_SOURCES
     src/image.cpp
     src/png.cpp
     src/jpeg.cpp
@@ -57,12 +86,28 @@ add_library(keel_imagefile STATIC
     src/gif.cpp
     src/webp.cpp
 )
+if(KEEL_IMAGEFILE_WITH_HIGHWAY)
+    list(APPEND KEEL_IMAGEFILE_SOURCES src/jpeg_highway.cpp)
+else()
+    list(APPEND KEEL_IMAGEFILE_SOURCES src/jpeg_portable.cpp)
+endif()
+
+add_library(keel_imagefile STATIC ${KEEL_IMAGEFILE_SOURCES})
 add_library(keel::imagefile ALIAS keel_imagefile)
 
 target_link_libraries(keel_imagefile
     PUBLIC  keel::keel
     PRIVATE keel::compress
 )
+if(KEEL_IMAGEFILE_WITH_HIGHWAY)
+    target_link_libraries(keel_imagefile PRIVATE hwy)
+    target_compile_definitions(keel_imagefile PRIVATE KEEL_IMAGEFILE_WITH_HIGHWAY=1)
+    get_target_property(_keel_imagefile_hwy_inc hwy INTERFACE_INCLUDE_DIRECTORIES)
+    if(_keel_imagefile_hwy_inc)
+        target_include_directories(keel_imagefile SYSTEM PRIVATE ${_keel_imagefile_hwy_inc})
+    endif()
+endif()
+
 target_compile_features(keel_imagefile PUBLIC cxx_std_20)
 set_target_properties(keel_imagefile PROPERTIES
     CXX_STANDARD 20
@@ -75,13 +120,16 @@ if(KEEL_IMAGEFILE_UNITY_BUILD)
     set_target_properties(keel_imagefile PROPERTIES UNITY_BUILD ON)
 endif()
 
-target_include_directories(keel_imagefile PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+target_include_directories(keel_imagefile
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
 if(MSVC)
-    target_compile_options(keel_imagefile PRIVATE /W4 /utf-8)
+    target_compile_options(keel_imagefile PRIVATE /W4 /utf-8 /bigobj)
     if(KEEL_IMAGEFILE_NO_EXCEPTIONS_RTTI)
         string(REGEX REPLACE "/EH[a-z]+" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
         string(REGEX REPLACE "/GR" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
@@ -105,6 +153,7 @@ if(COMMAND keel_enforce_guidelines)
         BAN_RAW_INTS ALL
         BAN_RAW_FLOATS ALL
         HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        ALLOWED_ANGLE_PREFIXES "hwy/"
         STANDALONE_HEADERS ${KEEL_IMAGEFILE_BUILD_TESTS}
         TEST_NAME test_guidelines_headers
         WARNINGS OFF

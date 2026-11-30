@@ -1,4 +1,5 @@
 #include "image_internal.h"
+#include "jpeg_kernels.h"
 
 namespace keel::imagefile {
 
@@ -101,25 +102,7 @@ constexpr DctBasis kDct = build_dct_basis();
 
 // Separable 2D IDCT: out = M^T * in * M
 void idct8x8(const f32 in[64], f32 out[64]) noexcept {
-    f32 tmp[64];
-    for (i32 v = 0; v < 8; ++v) {
-        for (i32 x = 0; x < 8; ++x) {
-            f32 sum = 0.0f;
-            for (i32 u = 0; u < 8; ++u) {
-                sum += in[v * 8 + u] * kDct.m[u][x];
-            }
-            tmp[v * 8 + x] = sum;
-        }
-    }
-    for (i32 y = 0; y < 8; ++y) {
-        for (i32 x = 0; x < 8; ++x) {
-            f32 sum = 0.0f;
-            for (i32 v = 0; v < 8; ++v) {
-                sum += kDct.m[v][y] * tmp[v * 8 + x];
-            }
-            out[y * 8 + x] = sum;
-        }
-    }
+    detail::jpeg_idct8x8(in, out);
 }
 
 // Separable 2D FDCT: out = M * in * M^T
@@ -166,12 +149,16 @@ void fdct8x8(const f32 in[64], f32 out[64]) noexcept {
 }
 
 struct DecHuffTable {
+    static constexpr i32 kFastBits = 9;
+    static constexpr usize kFastSize = usize{1} << kFastBits;
+
     u8 counts[16]{};
     u8 values[256]{};
     u16 num_values = 0;
     u32 min_code[17]{};
     u32 max_code[17]{};
     i32 val_ptr[17]{};
+    u16 fast_lut[kFastSize]{}; // High byte: code length (1..9), low byte: symbol; 0 if > 9 bits.
     bool populated = false;
 
     void set_default(const u8 default_counts[16], const u8* default_vals, u16 nvals) noexcept {
@@ -182,6 +169,7 @@ struct DecHuffTable {
     }
 
     [[nodiscard]] bool build() noexcept {
+        mem_zero(fast_lut, sizeof(fast_lut));
         u32 code = 0;
         i32 ptr = 0;
         for (i32 len = 1; len <= 16; ++len) {
@@ -193,6 +181,17 @@ struct DecHuffTable {
                 }
                 min_code[len] = code;
                 max_code[len] = code + cnt - 1u;
+                if (len <= kFastBits && ptr + as<i32>(cnt) <= as<i32>(num_values)) {
+                    const i32 shift = kFastBits - len;
+                    const u32 span = 1u << shift;
+                    for (u32 j = 0; j < cnt; ++j) {
+                        const u16 entry = as<u16>((as<u16>(len) << 8) | as<u16>(values[ptr + as<i32>(j)]));
+                        const u32 base = (code + j) << shift;
+                        for (u32 k = 0; k < span; ++k) {
+                            fast_lut[base + k] = entry;
+                        }
+                    }
+                }
                 code += cnt;
                 ptr += as<i32>(cnt);
             } else {
@@ -210,6 +209,22 @@ public:
     JpegBitReader(const u8* data, usize len) noexcept : m_data(data), m_len(len) {}
 
     void align_byte() noexcept {
+        if (m_hit_rst) {
+            m_pos = m_rst_next;
+            m_hit_rst = false;
+        } else if (!m_hit_marker) {
+            const usize unread_bytes = as<usize>(m_bit_count / 8);
+            m_pos = (m_pos > unread_bytes) ? (m_pos - unread_bytes) : 0;
+            if (m_pos + 1 < m_len && m_data[m_pos] == 0xFFu) {
+                usize q = m_pos + 1;
+                while (q < m_len && m_data[q] == 0xFFu) {
+                    ++q;
+                }
+                if (q < m_len && m_data[q] >= 0xD0u && m_data[q] <= 0xD7u) {
+                    m_pos = q + 1;
+                }
+            }
+        }
         m_bit_buf = 0;
         m_bit_count = 0;
     }
@@ -217,6 +232,9 @@ public:
     [[nodiscard]] usize next_marker_offset() const noexcept {
         if (m_hit_marker) {
             return m_marker_pos;
+        }
+        if (m_hit_rst) {
+            return m_rst_next;
         }
         const usize unread_bytes = as<usize>(m_bit_count / 8);
         usize pos = (m_pos > unread_bytes) ? (m_pos - unread_bytes) : 0;
@@ -241,17 +259,16 @@ public:
         return m_len;
     }
 
-    [[nodiscard]] u32 get_bits(i32 n) noexcept {
-        if (n <= 0) return 0;
-        while (m_bit_count < n) {
-            if (m_pos >= m_len) {
+    void fill_slow(i32 min_bits) noexcept {
+        while (m_bit_count < min_bits) {
+            if (m_hit_rst || m_pos >= m_len) {
                 m_bit_buf <<= 8;
                 m_bit_count += 8;
                 continue;
             }
             const usize byte_pos = m_pos;
             u8 b = m_data[m_pos++];
-            if (b == 0xFFu) {
+            if (b == 0xFFu) [[unlikely]] {
                 while (m_pos < m_len && m_data[m_pos] == 0xFFu) {
                     ++m_pos;
                 }
@@ -262,8 +279,10 @@ public:
                     if (marker == 0x00u) {
                         b = 0xFFu; // Stuffed literal 0xFF
                     } else if (marker >= 0xD0u && marker <= 0xD7u) {
-                        // Restart marker: skip and fetch next stream byte cleanly.
-                        continue;
+                        // Defer crossing restart marker until align_byte() consumes it.
+                        m_hit_rst = true;
+                        m_rst_next = m_pos;
+                        b = 0;
                     } else {
                         m_hit_marker = true;
                         m_marker_pos = byte_pos;
@@ -275,14 +294,49 @@ public:
             m_bit_buf = (m_bit_buf << 8) | as<u64>(b);
             m_bit_count += 8;
         }
+    }
+
+    void ensure_bits(i32 n) noexcept {
+        if (m_bit_count >= n) return;
+        if (m_bit_count <= 32 && !m_hit_marker && !m_hit_rst && m_pos + usize{8} <= m_len) [[likely]] {
+            const u64 raw = detail::read_u64_native(m_data + m_pos);
+            const u64 inv = raw ^ Limits<u64>::kMax;
+            const bool has_ff = (((inv - u64{0x0101010101010101}) & raw & u64{0x8080808080808080}) != u64{0});
+            if (!has_ff) [[likely]] {
+                const u32 b32 = detail::read_u32_be(m_data + m_pos);
+                m_bit_buf = (m_bit_buf << 32) | as<u64>(b32);
+                m_bit_count += 32;
+                m_pos += usize{4};
+                return;
+            }
+        }
+        fill_slow(n);
+    }
+
+    [[nodiscard]] u32 get_bits(i32 n) noexcept {
+        if (n <= 0) return 0;
+        ensure_bits(n);
         const u32 val = as<u32>((m_bit_buf >> (m_bit_count - n)) & ((u64{1} << n) - 1u));
         m_bit_count -= n;
         return val;
     }
 
     [[nodiscard]] i32 decode_symbol(const DecHuffTable& ht) noexcept {
-        u32 code = 0;
-        for (i32 len = 1; len <= 16; ++len) {
+        ensure_bits(DecHuffTable::kFastBits);
+        const u32 peek9 = as<u32>((m_bit_buf >> (m_bit_count - DecHuffTable::kFastBits)) & 0x1FFu);
+        const u16 entry = ht.fast_lut[peek9];
+        if (entry != 0u) [[likely]] {
+            m_bit_count -= as<i32>(entry >> 8);
+            return as<i32>(entry & 0xFFu);
+        }
+        u32 code = peek9;
+        i32 len = DecHuffTable::kFastBits;
+        m_bit_count -= DecHuffTable::kFastBits;
+        if (code <= ht.max_code[len] && code >= ht.min_code[len]) {
+            const i32 idx = ht.val_ptr[len] + as<i32>(code - ht.min_code[len]);
+            return (idx >= 0 && idx < as<i32>(ht.num_values)) ? ht.values[idx] : 0;
+        }
+        for (len = DecHuffTable::kFastBits + 1; len <= 16; ++len) {
             code = (code << 1) | get_bits(1);
             if (code <= ht.max_code[len] && code >= ht.min_code[len]) {
                 const i32 idx = ht.val_ptr[len] + as<i32>(code - ht.min_code[len]);
@@ -298,7 +352,9 @@ public:
     [[nodiscard]] i32 decode_value(i32 cat) noexcept {
         if (cat <= 0) return 0;
         if (cat > 15) cat = 15;
-        const u32 bits = get_bits(cat);
+        ensure_bits(cat);
+        const u32 bits = as<u32>((m_bit_buf >> (m_bit_count - cat)) & ((u64{1} << cat) - 1u));
+        m_bit_count -= cat;
         if (bits < (1u << (cat - 1))) {
             return as<i32>(bits) - ((1 << cat) - 1);
         }
@@ -313,6 +369,8 @@ private:
     i32 m_bit_count = 0;
     bool m_hit_marker = false;
     usize m_marker_pos = 0;
+    bool m_hit_rst = false;
+    usize m_rst_next = 0;
 };
 
 void decode_prog_dc_first(JpegBitReader& reader, const DecHuffTable& dc_ht, i32& last_dc, i16 blk[64],
@@ -431,28 +489,40 @@ void decode_block_coefs(JpegBitReader& reader, const DecHuffTable& dc_ht, const 
 
 void decode_block(JpegBitReader& reader, const DecHuffTable& dc_ht, const DecHuffTable& ac_ht, const u16 q_table[64],
                   i32& last_dc, f32 out_spatial[64]) noexcept {
-    f32 freq[64]{};
     const i32 dc_cat = reader.decode_symbol(dc_ht);
     const i32 dc_diff = reader.decode_value(dc_cat);
     last_dc += dc_diff;
-    freq[0] = as<f32>(last_dc * as<i32>(q_table[0]));
+    const f32 dc_freq = as<f32>(last_dc * as<i32>(q_table[0]));
 
-    i32 k = 1;
-    while (k < 64) {
-        const i32 sym = reader.decode_symbol(ac_ht);
-        if (sym == 0x00) break; // EOB
-        if (sym == 0xF0) {      // ZRL (16 zeros)
-            k += 16;
-            continue;
+    const i32 sym1 = reader.decode_symbol(ac_ht);
+    if (sym1 == 0x00) {
+        const f32 dc_spatial = dc_freq * 0.125f;
+        for (i32 i = 0; i < 64; ++i) {
+            out_spatial[i] = dc_spatial;
         }
-        const i32 run = (sym >> 4) & 0x0F;
-        const i32 cat = sym & 0x0F;
-        k += run;
+        return;
+    }
+
+    f32 freq[64]{};
+    freq[0] = dc_freq;
+    i32 k = 1;
+    i32 sym = sym1;
+    for (;;) {
+        if (sym == 0xF0) { // ZRL (16 zeros)
+            k += 16;
+        } else {
+            const i32 run = (sym >> 4) & 0x0F;
+            const i32 cat = sym & 0x0F;
+            k += run;
+            if (k >= 64) break;
+            const i32 val = reader.decode_value(cat);
+            const u8 zz = kZigzag[k];
+            freq[zz] = as<f32>(val * as<i32>(q_table[k]));
+            ++k;
+        }
         if (k >= 64) break;
-        const i32 val = reader.decode_value(cat);
-        const u8 zz = kZigzag[k];
-        freq[zz] = as<f32>(val * as<i32>(q_table[k]));
-        ++k;
+        sym = reader.decode_symbol(ac_ht);
+        if (sym == 0x00) break; // EOB
     }
     idct8x8(freq, out_spatial);
 }
@@ -1238,19 +1308,11 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
                     const u32 cr_w = as<u32>(comps[2].h_samp) * 8u;
                     for (u32 ly = 0; ly < ly_end; ++ly) {
                         u8* out_row = dst + as<usize>(r0 + ly) * row_stride + as<usize>(c0) * 3u;
-                        for (u32 lx = 0; lx < lx_end; ++lx) {
-                            const f32 y_val = mcu_planes[0][ly * y_w + lx];
-                            const f32 cb_val = mcu_planes[1][ly * cb_w + lx];
-                            const f32 cr_val = mcu_planes[2][ly * cr_w + lx];
-
-                            const f32 r = y_val + 1.402f * cr_val + 128.0f;
-                            const f32 g = y_val - 0.344136f * cb_val - 0.714136f * cr_val + 128.0f;
-                            const f32 b = y_val + 1.772f * cb_val + 128.0f;
-
-                            out_row[lx * 3u + 0] = jpeg_impl::clamp_f32_to_u8(r);
-                            out_row[lx * 3u + 1] = jpeg_impl::clamp_f32_to_u8(g);
-                            out_row[lx * 3u + 2] = jpeg_impl::clamp_f32_to_u8(b);
-                        }
+                        detail::jpeg_ycbcr_to_rgb_f32_row(
+                            mcu_planes[0] + ly * y_w,
+                            mcu_planes[1] + ly * cb_w,
+                            mcu_planes[2] + ly * cr_w,
+                            out_row, lx_end);
                     }
                 }
 
@@ -1330,7 +1392,7 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
         }
     }
 
-    auto sample_component = [&](u16 ci, u32 x, u32 y) noexcept -> f32 {
+    auto upsample_row = [&](u16 ci, u32 y, u8* row_buf) noexcept {
         const ComponentInfo& c = comps[ci];
         const u32 cw = comp_w[ci];
         const u32 ch = comp_h[ci];
@@ -1339,55 +1401,88 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
         const bool v2 = (c.v_samp * 2u == max_v);
 
         if (c.h_samp == max_h && c.v_samp == max_v) {
-            return as<f32>(pl[as<usize>(y) * as<usize>(cw) + as<usize>(x)]);
+            mem_copy(row_buf, pl + as<usize>(y) * as<usize>(cw), as<usize>(width));
+            return;
         }
         if (h2 && v2) {
-            // 4:2:0 triangle filter (9:3:3:1), matching libjpeg h2v2_fancy_upsample.
-            const u32 cx = x >> 1;
             const u32 cy = y >> 1;
-            const u32 cx_far = ((x & 1u) == 0u) ? ((cx > 0u) ? (cx - 1u) : 0u) : ((cx + 1u < cw) ? (cx + 1u) : cx);
             const u32 cy_far = ((y & 1u) == 0u) ? ((cy > 0u) ? (cy - 1u) : 0u) : ((cy + 1u < ch) ? (cy + 1u) : cy);
             const u8* r0 = pl + as<usize>(cy) * as<usize>(cw);
             const u8* r1 = pl + as<usize>(cy_far) * as<usize>(cw);
-            const i32 v = 9 * as<i32>(r0[cx]) + 3 * as<i32>(r0[cx_far]) + 3 * as<i32>(r1[cx]) + as<i32>(r1[cx_far]);
-            return as<f32>((v + 8) >> 4);
+            if (width == 0u) return;
+            if (width == 1u) {
+                const i32 v = 9 * as<i32>(r0[0]) + 3 * as<i32>(r0[0]) + 3 * as<i32>(r1[0]) + as<i32>(r1[0]);
+                row_buf[0] = as<u8>((v + 8) >> 4);
+                return;
+            }
+            // Leftmost pair cx = 0
+            {
+                const i32 s0 = 3 * as<i32>(r0[0]) + as<i32>(r1[0]);
+                const u32 c_right = (1u < cw) ? 1u : 0u;
+                const i32 s_right = 3 * as<i32>(r0[c_right]) + as<i32>(r1[c_right]);
+                row_buf[0] = as<u8>((3 * s0 + s0 + 8) >> 4);
+                row_buf[1] = as<u8>((3 * s0 + s_right + 8) >> 4);
+            }
+            const u32 pairs_end = (width >= 2u && cw >= 2u) ? (((width < (cw - 1u) * 2u) ? (width >> 1) : (cw - 1u))) : 1u;
+            for (u32 cx = 1u; cx < pairs_end; ++cx) {
+                const i32 s_cur = 3 * as<i32>(r0[cx]) + as<i32>(r1[cx]);
+                const i32 s_prev = 3 * as<i32>(r0[cx - 1u]) + as<i32>(r1[cx - 1u]);
+                const i32 s_next = 3 * as<i32>(r0[cx + 1u]) + as<i32>(r1[cx + 1u]);
+                row_buf[2u * cx + 0u] = as<u8>((3 * s_cur + s_prev + 8) >> 4);
+                row_buf[2u * cx + 1u] = as<u8>((3 * s_cur + s_next + 8) >> 4);
+            }
+            for (u32 x = pairs_end * 2u; x < width; ++x) {
+                const u32 cx = x >> 1;
+                const u32 cx_far = ((x & 1u) == 0u) ? ((cx > 0u) ? (cx - 1u) : 0u) : ((cx + 1u < cw) ? (cx + 1u) : cx);
+                const i32 v = 9 * as<i32>(r0[cx]) + 3 * as<i32>(r0[cx_far]) + 3 * as<i32>(r1[cx]) + as<i32>(r1[cx_far]);
+                row_buf[x] = as<u8>((v + 8) >> 4);
+            }
+            return;
         }
         if (h2 && c.v_samp == max_v) {
-            // 4:2:2 horizontal triangle filter (3:1), matching libjpeg h2v1_fancy_upsample.
-            const u32 cx = x >> 1;
-            const u32 cx_far = ((x & 1u) == 0u) ? ((cx > 0u) ? (cx - 1u) : 0u) : ((cx + 1u < cw) ? (cx + 1u) : cx);
             const u8* r0 = pl + as<usize>(y) * as<usize>(cw);
-            const i32 v = 3 * as<i32>(r0[cx]) + as<i32>(r0[cx_far]);
-            return as<f32>((v + 2) >> 2);
+            for (u32 x = 0; x < width; ++x) {
+                const u32 cx = x >> 1;
+                const u32 cx_far = ((x & 1u) == 0u) ? ((cx > 0u) ? (cx - 1u) : 0u) : ((cx + 1u < cw) ? (cx + 1u) : cx);
+                row_buf[x] = as<u8>((3 * as<i32>(r0[cx]) + as<i32>(r0[cx_far]) + 2) >> 2);
+            }
+            return;
         }
         if (v2 && c.h_samp == max_h) {
-            // 4:4:0 vertical triangle filter (3:1).
             const u32 cy = y >> 1;
             const u32 cy_far = ((y & 1u) == 0u) ? ((cy > 0u) ? (cy - 1u) : 0u) : ((cy + 1u < ch) ? (cy + 1u) : cy);
-            const i32 v = 3 * as<i32>(pl[as<usize>(cy) * as<usize>(cw) + x]) +
-                          as<i32>(pl[as<usize>(cy_far) * as<usize>(cw) + x]);
-            return as<f32>((v + 2) >> 2);
+            const u8* r0 = pl + as<usize>(cy) * as<usize>(cw);
+            const u8* r1 = pl + as<usize>(cy_far) * as<usize>(cw);
+            for (u32 x = 0; x < width; ++x) {
+                row_buf[x] = as<u8>((3 * as<i32>(r0[x]) + as<i32>(r1[x]) + 2) >> 2);
+            }
+            return;
         }
-        const u32 cx = (x * c.h_samp) / max_h;
         const u32 cy = (y * c.v_samp) / max_v;
-        return as<f32>(pl[as<usize>(cy) * as<usize>(cw) + as<usize>(cx)]);
+        const u8* r0 = pl + as<usize>(cy) * as<usize>(cw);
+        for (u32 x = 0; x < width; ++x) {
+            const u32 cx = (x * c.h_samp) / max_h;
+            row_buf[x] = r0[cx];
+        }
     };
 
+    const bool y_full = (comps[0].h_samp == max_h && comps[0].v_samp == max_v);
+    Array<u8> row_y_buf(y_full ? 0u : as<usize>(width), u8{0}, prog_scratch.allocator());
+    Array<u8> row_cb_buf(as<usize>(width), u8{0}, prog_scratch.allocator());
+    Array<u8> row_cr_buf(as<usize>(width), u8{0}, prog_scratch.allocator());
+
     for (u32 y = 0; y < height; ++y) {
-        u8* out_row = dst + as<usize>(y) * row_stride;
-        for (u32 x = 0; x < width; ++x) {
-            const f32 y_val = sample_component(0u, x, y);
-            const f32 cb_val = sample_component(1u, x, y) - 128.0f;
-            const f32 cr_val = sample_component(2u, x, y) - 128.0f;
-
-            const f32 r = y_val + 1.402f * cr_val;
-            const f32 g = y_val - 0.344136f * cb_val - 0.714136f * cr_val;
-            const f32 b = y_val + 1.772f * cb_val;
-
-            out_row[x * 3u + 0u] = jpeg_impl::clamp_f32_to_u8(r);
-            out_row[x * 3u + 1u] = jpeg_impl::clamp_f32_to_u8(g);
-            out_row[x * 3u + 2u] = jpeg_impl::clamp_f32_to_u8(b);
+        const u8* y_row = nullptr;
+        if (y_full) {
+            y_row = comp_planes[0].data() + as<usize>(y) * as<usize>(comp_w[0]);
+        } else {
+            upsample_row(0u, y, row_y_buf.data());
+            y_row = row_y_buf.data();
         }
+        upsample_row(1u, y, row_cb_buf.data());
+        upsample_row(2u, y, row_cr_buf.data());
+        u8* out_row = dst + as<usize>(y) * row_stride;
+        detail::jpeg_ycbcr_to_rgb_u8_row(y_row, row_cb_buf.data(), row_cr_buf.data(), out_row, width);
     }
 
     if (opts.apply_exif_orientation && exif_orientation >= 2u && exif_orientation <= 8u) {
