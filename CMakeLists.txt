@@ -3,6 +3,7 @@ project(keel_imagefile VERSION 1.2.1 LANGUAGES CXX)
 
 option(KEEL_IMAGEFILE_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in keel_imagefile" ON)
 option(KEEL_IMAGEFILE_NO_EXCEPTIONS_RTTI "Compile keel_imagefile without C++ exceptions and RTTI" OFF)
+option(KEEL_IMAGEFILE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in keel_imagefile" ${PROJECT_IS_TOP_LEVEL})
 option(KEEL_IMAGEFILE_BUILD_TESTS "Build keel_imagefile unit tests and header purity checks" ${PROJECT_IS_TOP_LEVEL})
 option(KEEL_IMAGEFILE_UNITY_BUILD "Enable unity build on keel_imagefile" OFF)
 
@@ -20,7 +21,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        3e86490f1af03ad2bf534dc953219b836769caf3
+        GIT_TAG        befcdeb5e42861791535c3a22948cf14f3b50241
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -42,7 +43,7 @@ if(NOT TARGET keel::compress)
     FetchContent_Declare(
         keel_compress
         GIT_REPOSITORY https://github.com/keelcpp/compress.git
-        GIT_TAG        b80efc94df345f1cd076358e970b770e6074c06d
+        GIT_TAG        b16f1b5483c91e95f695c4875217a49ef800617f
     )
     FetchContent_MakeAvailable(keel_compress)
 endif()
@@ -129,7 +130,7 @@ target_include_directories(keel_imagefile
 )
 
 if(MSVC)
-    target_compile_options(keel_imagefile PRIVATE /W4 /utf-8 /bigobj)
+    target_compile_options(keel_imagefile PRIVATE /bigobj)
     if(KEEL_IMAGEFILE_NO_EXCEPTIONS_RTTI)
         string(REGEX REPLACE "/EH[a-z]+" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
         string(REGEX REPLACE "/GR" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
@@ -137,7 +138,6 @@ if(MSVC)
         target_compile_definitions(keel_imagefile PUBLIC _HAS_EXCEPTIONS=0)
     endif()
 else()
-    target_compile_options(keel_imagefile PRIVATE -Wall -Wextra -Wpedantic)
     if(KEEL_IMAGEFILE_NO_EXCEPTIONS_RTTI)
         target_compile_options(keel_imagefile PUBLIC -fno-exceptions -fno-rtti)
     endif()
@@ -147,18 +147,21 @@ if(KEEL_IMAGEFILE_BUILD_TESTS)
     enable_testing()
 endif()
 
-if(COMMAND keel_enforce_guidelines)
-    keel_enforce_guidelines(keel_imagefile
-        SCOPE ALL
-        BAN_RAW_INTS ALL
-        BAN_RAW_FLOATS ALL
-        HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        ALLOWED_ANGLE_PREFIXES "hwy/"
-        STANDALONE_HEADERS ${KEEL_IMAGEFILE_BUILD_TESTS}
-        TEST_NAME test_guidelines_headers
-        WARNINGS OFF
-    )
-endif()
+keel_enforce_guidelines(keel_imagefile
+    SCOPE ALL
+    BAN_STL ON
+    BAN_RAW_INTS ALL
+    BAN_RAW_FLOATS ALL
+    BAN_ARITHMETIC_STATIC_CAST ALL
+    ALLOW_STDEXCEPT OFF
+    HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    SCAN_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    ALLOWED_ANGLE_PREFIXES "hwy/"
+    STANDALONE_HEADERS ${KEEL_IMAGEFILE_BUILD_TESTS}
+    TEST_NAME test_guidelines_headers
+    WARNINGS ON
+    WARNINGS_AS_ERRORS ${KEEL_IMAGEFILE_WARNINGS_AS_ERRORS}
+)
 
 include(CMakePackageConfigHelpers)
 install(TARGETS keel_imagefile EXPORT keel_imagefileTargets
@@ -194,19 +197,16 @@ if(KEEL_IMAGEFILE_BUILD_TESTS)
     target_compile_definitions(test_imagefile PRIVATE
         KEEL_IMAGEFILE_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
     )
-    if(MSVC)
-        target_compile_options(test_imagefile PRIVATE /W4 /utf-8)
-    else()
-        target_compile_options(test_imagefile PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    if(COMMAND keel_enforce_guidelines)
-        keel_enforce_guidelines(test_imagefile
-            SCOPE ALL
-            BAN_RAW_INTS ALL
-            BAN_RAW_FLOATS ALL
-            WARNINGS OFF
-        )
-    endif()
+    keel_enforce_guidelines(test_imagefile
+        SCOPE ALL
+        BAN_STL ON
+        BAN_RAW_INTS ALL
+        BAN_RAW_FLOATS ALL
+        BAN_ARITHMETIC_STATIC_CAST ALL
+        ALLOW_STDEXCEPT OFF
+        WARNINGS ON
+        WARNINGS_AS_ERRORS ${KEEL_IMAGEFILE_WARNINGS_AS_ERRORS}
+    )
     add_test(NAME test_imagefile COMMAND test_imagefile)
 
     get_target_property(KEEL_CORE_INC_DIRS keel::keel INTERFACE_INCLUDE_DIRECTORIES)
