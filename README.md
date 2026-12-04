@@ -2,6 +2,12 @@
 
 Lightweight C++20 image decoding, encoding, and header inspection library built on [`keelcpp/keel`](https://github.com/keelcpp/keel) and [`keelcpp/compress`](https://github.com/keelcpp/compress) under the `0BSD` license.
 
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 ## Supported Formats
 
 - **PNG:** 1/2/4/8/16-bit grayscale, grayscale+alpha, RGB, RGBA, indexed (`PLTE`), `tRNS` transparency (color-key and indexed alpha), and Adam7 interlacing (decode, encode, peek).
