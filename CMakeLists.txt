@@ -21,7 +21,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        befcdeb5e42861791535c3a22948cf14f3b50241
+        GIT_TAG        db60e336f83ea45ff9e6c70bf604c9810551119a
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -43,7 +43,7 @@ if(NOT TARGET keel::compress)
     FetchContent_Declare(
         keel_compress
         GIT_REPOSITORY https://github.com/keelcpp/compress.git
-        GIT_TAG        b16f1b5483c91e95f695c4875217a49ef800617f
+        GIT_TAG        2e821b082a5b7694d65714ae9118f0d7594fbdc8
     )
     FetchContent_MakeAvailable(keel_compress)
 endif()

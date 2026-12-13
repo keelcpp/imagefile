@@ -938,9 +938,7 @@ Result<Image> decode_jpeg(ArrayRef<u8> bytes, const ImageDecodeOptions& opts, Al
             }
 
             if (!prog_allocated) {
-                KEEL_TRY_ASSIGN(const usize unused_total,
-                                detail::validate_decode_allocation(width, height, channels, SampleType::U8, opts));
-                (void)unused_total;
+                KEEL_TRY(detail::validate_decode_allocation(width, height, channels, SampleType::U8, opts));
                 prog_max_h = 1;
                 prog_max_v = 1;
                 for (u16 ci = 0; ci < channels; ++ci) {

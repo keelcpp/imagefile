@@ -1281,7 +1281,7 @@ void test_file_io_and_robustness() {
             TEST_CHECK(rd->pixels == rgb.pixels);
         }
 
-        (void)fs_remove(sp);
+        keel::discard(fs_remove(sp));
     }
 
     // Empty / garbage / truncated / corrupted inputs
@@ -1403,7 +1403,7 @@ void test_file_io_and_robustness() {
         TEST_CHECK(w_err.is_ok());
         auto r_tif = read_image(opts_tif, {}, a);
         TEST_CHECK(r_tif.is_ok() && r_tif->pixels == mut_img.pixels);
-        (void)fs_remove(opts_tif);
+        keel::discard(fs_remove(opts_tif));
     }
 }
 
@@ -2308,7 +2308,7 @@ i32 cli_decode(StringRef in_path, StringRef out_raw_path, u32 page, bool expand_
     if (dec->has_palette()) {
         String pal_path = keel::format("{}.pal", out_raw_path);
         const u8* pbytes = reinterpret_cast<const u8*>(dec->palette.data());
-        (void)fs_write_file(pal_path, ArrayRef<u8>(pbytes, dec->palette.size() * sizeof(u16)));
+        keel::discard(fs_write_file(pal_path, ArrayRef<u8>(pbytes, dec->palette.size() * sizeof(u16))));
     }
 
     keel::println(
@@ -2339,11 +2339,11 @@ i32 cli_encode(StringRef fmt, u32 w, u32 h, u16 ch, SampleType st, StringRef in_
         enc = encode_png(view, PngEncodeOptions{.compression_level = 6});
     } else if (fmt == "webp") {
         u32 eff = 4;
-        if (!extra.empty()) (void)parse_u32_arg(extra, eff);
+        if (!extra.empty()) keel::discard(parse_u32_arg(extra, eff));
         enc = encode_webp(view, WebpEncodeOptions{.effort = keel::as<i32>(eff)});
     } else if (fmt == "jpeg") {
         u32 q = 92;
-        if (!extra.empty()) (void)parse_u32_arg(extra, q);
+        if (!extra.empty()) keel::discard(parse_u32_arg(extra, q));
         enc = encode_jpeg(view, JpegEncodeOptions{.quality = keel::as<i32>(q)});
     } else if (fmt == "bmp") {
         enc = encode_bmp(view);
@@ -2400,8 +2400,8 @@ i32 cli_fuzz_dir(StringRef dir_path) {
         auto bytes_res = fs_read_file(ent.full_path);
         if (!bytes_res) return true;
         ++total;
-        (void)sniff_image_format(*bytes_res);
-        (void)peek_image(*bytes_res);
+        keel::discard(sniff_image_format(*bytes_res));
+        keel::discard(peek_image(*bytes_res));
         auto dec = decode_image(*bytes_res, opts);
         if (dec.is_ok()) {
             ++ok_count;
@@ -2425,7 +2425,7 @@ int main(int argc, char** argv) {
         u32 page = 0;
         bool expand = false;
         bool apply_exif = false;
-        if (argc >= 5) (void)parse_u32_arg(StringRef(argv[4]), page);
+        if (argc >= 5) keel::discard(parse_u32_arg(StringRef(argv[4]), page));
         if (argc >= 6 && StringRef(argv[5]) == "1") expand = true;
         if (argc >= 7 && StringRef(argv[6]) == "1") apply_exif = true;
         return cli_decode(StringRef(argv[2]), StringRef(argv[3]), page, expand, apply_exif);

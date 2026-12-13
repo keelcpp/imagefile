@@ -462,7 +462,7 @@ struct Vp8lHuffTree {
                 }
             }
         }
-        (void)br.read_bits(32); // Force EOS on invalid codeword
+        keel::discard(br.read_bits(32)); // Force EOS on invalid codeword
         return 0;
     }
 };
@@ -1619,7 +1619,7 @@ struct Vp8MbFilterInfo {
 
     Vp8BoolDecoder bd0(data + 10u, first_part_size);
     const i32 color_space = bd0.get_bit(128u);
-    (void)bd0.get_bit(128u); // clamping_type
+    keel::discard(bd0.get_bit(128u)); // clamping_type
     if (color_space != 0) [[unlikely]] {
         return ErrorCode::NotSupported;
     }
@@ -1718,7 +1718,7 @@ struct Vp8MbFilterInfo {
         quants[s].uv_ac = kAcQLookup[clamp_q_index(qi + uv_ac_delta)];
     }
 
-    (void)bd0.get_bit(128u); // refresh_entropy_probs
+    keel::discard(bd0.get_bit(128u)); // refresh_entropy_probs
 
     // Token probability updates (RFC 6386 Section 9.9)
     u8 coeff_probs[1056];
