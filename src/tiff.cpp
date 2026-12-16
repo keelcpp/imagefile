@@ -764,7 +764,7 @@ void write_u64_le_at(Array<u8>& buf, usize off, u64 v) noexcept {
     return out;
 }
 
-[[nodiscard]] Array<u8> encode_lzw(const u8* src, usize n, Arena& arena, Allocator* alloc) {
+[[nodiscard]] Array<u8> encode_lzw(const u8* src, usize n, Allocator* alloc) {
     constexpr u32 kClearCode = 256u;
     constexpr u32 kEoiCode = 257u;
     // Per TIFF 6.0 Section 13, emit ClearCode before code 4094 for maximum decoder compatibility.
@@ -773,9 +773,11 @@ void write_u64_le_at(Array<u8>& buf, usize off, u64 v) noexcept {
     constexpr u32 kHashMask = kHashSize - 1u;
     constexpr u32 kEmptyKey = 0xFFFFFFFFu;
 
-    ArenaTemp tmp = arena.begin_temp();
-    u32* slot_key = arena.alloc_array<u32>(kHashSize);
-    u16* slot_val = arena.alloc_array<u16>(kHashSize);
+    // Select a thread-local scratch arena guaranteed disjoint from `alloc` so rewinding `tmp`
+    // on return never invalidates `out` (even when `alloc` itself is a caller's ArenaTemp).
+    ArenaTemp tmp = get_scratch(alloc);
+    u32* slot_key = tmp.arena().alloc_array<u32>(kHashSize);
+    u16* slot_val = tmp.arena().alloc_array<u16>(kHashSize);
     mem_set(slot_key, 0xFF, kHashSize * sizeof(u32));
 
     Array<u8> out(alloc);
@@ -1506,7 +1508,7 @@ Result<Array<u8>> encode_tiff(
             strip = tiff_impl::encode_packbits(raw_bytes.data(), raw_bytes.size(), work_alloc);
             break;
         case TiffCompression::Lzw:
-            strip = tiff_impl::encode_lzw(raw_bytes.data(), raw_bytes.size(), scratch.arena(), work_alloc);
+            strip = tiff_impl::encode_lzw(raw_bytes.data(), raw_bytes.size(), work_alloc);
             break;
         case TiffCompression::Deflate:
             strip = keel::compress::zlib_compress(raw_bytes.as_ref(), 6, work_alloc);
